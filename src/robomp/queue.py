@@ -69,6 +69,8 @@ class WorkerPool:
         self._housekeeping: set[str] = set()
         # Deliveries running in the light pool: a light slot, no lane.
         self._light: set[str] = set()
+        # Deliveries claimed for a regular slot.
+        self._work: set[str] = set()
         # Cancellation: workers register a stop hook via the contextvar helpers
         # in this module; the API surface fires them on demand. Plain dict/set
         # are GIL-safe for single-key ops, which is all we do.
@@ -270,12 +272,17 @@ class WorkerPool:
                     self._inflight.add(row.issue_key or row.delivery_id)
                     self._light.add(row.delivery_id)
                     return row
+            # Without lane caps nothing else stops the pool from claiming the whole
+            # queue and holding it as `running` in front of a few slots.
+            if len(self._work) >= self.settings.max_concurrency:
+                return None
             row = await asyncio.to_thread(
                 self.db.claim_next_event, exclude_repos=self._full_lane_repos(), exclude_keys=busy, pool="work"
             )
             if row is None:
                 return None
             self._inflight.add(row.issue_key or row.delivery_id)
+            self._work.add(row.delivery_id)
             lane = self.settings.lane_for_repo(row.repo)
             if lane is not None:
                 self._lane_inflight[lane.name] = self._lane_inflight.get(lane.name, 0) + 1
@@ -296,6 +303,7 @@ class WorkerPool:
             self._inflight.discard(key)
             self._housekeeping.discard(row.delivery_id)
             self._light.discard(row.delivery_id)
+            self._work.discard(row.delivery_id)
             lane_name = self._event_lane.pop(row.delivery_id, None)
             if lane_name is not None:
                 remaining = self._lane_inflight.get(lane_name, 0) - 1

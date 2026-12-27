@@ -497,6 +497,20 @@ async def test_comment_waits_for_the_triage_it_follows(settings: Settings, db: D
 
 
 @pytest.mark.asyncio
+async def test_uncapped_lane_claims_no_more_than_the_slots(settings: Settings, db: Database) -> None:
+    settings.max_concurrency = 2
+    pool = _make_pool(settings, db)
+    for n in range(4):
+        db.record_event(delivery_id=f"c{n}", event_type="issue_comment", repo="octo/widget", issue_key=None, payload={})
+
+    claimed = await _drain_claims(pool)
+    assert len(claimed) == 2
+    await pool._release(claimed[0])
+
+    assert len(await _drain_claims(pool)) == 1
+
+
+@pytest.mark.asyncio
 async def test_event_waiting_on_its_issue_does_not_stall_the_queue(settings: Settings, db: Database) -> None:
     pool = _make_pool(settings, db)
     for delivery, number in (("waiting", 1), ("behind", 2)):
