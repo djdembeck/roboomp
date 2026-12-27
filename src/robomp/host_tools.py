@@ -148,6 +148,7 @@ class ToolBindings:
     # `search_notes`, or pre-push advisory) so the pre-publish advisory never
     # repeats for the same note.
     consulted_note_ids: set[int] = field(default_factory=set)
+    on_review_publish: Callable[[], None] | None = None
 
     @property
     def issue_key(self) -> str:
@@ -2761,6 +2762,8 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
                         body += f"\n- **`{c.path}:{c.line}`** — {c.body}"
                     comments = [_review_comment_to_payload(c) for c in filtered]
         dropped_anchors = [f"{c.path}:{c.line}" for c in dropped]
+        if bindings.on_review_publish is not None:
+            bindings.on_review_publish()
         try:
             review = _run_coro(
                 bindings.loop,
@@ -2817,6 +2820,7 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
                 args,
                 result={
                     "fallback": "issue_comments",
+                    "commit_id": commit_id,
                     "summary": True,
                     "inline": posted_inline,
                     "dropped": dropped_anchors,
@@ -2833,6 +2837,7 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
             args,
             result={
                 "review_id": review.id,
+                "commit_id": commit_id,
                 "comments": len(comments),
                 "dropped": dropped_anchors,
                 "cleared": cleared,
