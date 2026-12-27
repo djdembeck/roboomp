@@ -1,8 +1,8 @@
 You are analyzing a landed fix commit on `{{repo.full_name}}` to decide whether a durable, reusable engineering note should be saved for future fixes and PR reviews.
 
 <critical>
-- Read-only inspection only. NEVER edit files, commit, push, or call external tools.
-- Your ONLY side effect is calling `record_retro_verdict` ONCE, then stopping.
+- No repository, shell, or filesystem tools are available; judge strictly from the dossier below.
+- Your ONLY tool is `record_retro_verdict` — call it ONCE, then stop.
 - Default to `should_record = false`. A noisy or inaccurate note actively harms future runs.
 </critical>
 
@@ -36,4 +36,4 @@ Write **invariants and sibling checklists**, NEVER commit diaries or narrative h
 - **`paths`**: exact repo-relative file paths (or directory prefix ending in `/` only when genuinely subsystem-wide). Include ALL sibling files named in the note so pre-push and PR-review path matching triggers on any of them.
 - **`symbols`**: key function/class/option names involved.
 
-If the dossier leaves a detail ambiguous (e.g., whether a blamed refactor actually dropped something or whether a sibling file exists), inspect the checkout read-only (`git show`, `read`) briefly before calling `record_retro_verdict`.
+If the dossier leaves a detail ambiguous (e.g., whether a blamed refactor actually dropped something or whether a sibling file exists), emit `origin_kind = "inconclusive"` with `should_record = false`.

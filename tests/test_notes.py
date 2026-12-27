@@ -23,7 +23,7 @@ from robomp.notes import (
     relevant_notes_for_paths,
 )
 from robomp.repo_config import NotesConfig, RepoProfile
-from robomp.sandbox import LocalGitTransport, Workspace
+from robomp.sandbox import LocalGitTransport, SandboxManager, Workspace
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -178,26 +178,19 @@ def _make_worktree_with_origin(tmp_path: Path) -> tuple[Workspace, Path]:
     _git(seed, "remote", "add", "origin", str(bare))
     _git(seed, "push", "-u", "origin", "main")
 
-    ws_root = tmp_path / "ws"
-    repo_dir = ws_root / "repo"
-    for p in (ws_root, ws_root / ".omp-session", ws_root / "context", ws_root / "artifacts"):
-        p.mkdir(parents=True, exist_ok=True)
-    _git(ws_root, "clone", str(bare), "repo")
-    _git(repo_dir, "checkout", "-b", "farm/abc12345/fix-nested")
-    (repo_dir / "src/nested.py").write_text("def lookup():\n    return 'path'\n", encoding="utf-8")
-    _git(repo_dir, "add", "src/nested.py")
-    _git(repo_dir, "commit", "-m", "fix(shell): search PATH in nested shell")
-
-    ws = Workspace(
-        root=ws_root,
-        repo_dir=repo_dir,
-        session_dir=ws_root / ".omp-session",
-        context_dir=ws_root / "context",
-        artifacts_dir=ws_root / "artifacts",
-        branch="farm/abc12345/fix-nested",
-        repo_full_name="octo/widget",
-        issue_number=42,
+    sandbox = SandboxManager(tmp_path / "workspaces", transport=LocalGitTransport(token=None))
+    ws = sandbox.ensure_workspace(
+        repo="octo/widget",
+        number=42,
+        title="fix nested",
+        clone_url=str(bare),
+        default_branch="main",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
     )
+    (ws.repo_dir / "src/nested.py").write_text("def lookup():\n    return 'path'\n", encoding="utf-8")
+    _git(ws.repo_dir, "add", "src/nested.py")
+    _git(ws.repo_dir, "commit", "-m", "fix(shell): search PATH in nested shell")
     return ws, bare
 
 
@@ -263,7 +256,7 @@ def test_search_notes_and_pre_push_advisory_fires_once(tmp_path: Path, db: Datab
 
         # Because the note was already consulted via search_notes, gh_push_branch does NOT block!
         push_out = tools["gh_push_branch"].execute({}, _ctx("tc-2"))
-        assert "pushed farm/abc12345/fix-nested" in push_out
+        assert f"pushed {ws.branch}" in push_out
 
         # Now add a SECOND unconsulted note on src/nested.py and push -> blocks ONCE, then passes.
         note2 = db.create_repo_note(
@@ -281,7 +274,7 @@ def test_search_notes_and_pre_push_advisory_fires_once(tmp_path: Path, db: Datab
 
         # Immediate retry passes without repeating the advisory.
         push_out_2 = tools["gh_push_branch"].execute({}, _ctx("tc-4"))
-        assert "pushed farm/abc12345/fix-nested" in push_out_2
+        assert f"pushed {ws.branch}" in push_out_2
     finally:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)

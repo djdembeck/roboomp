@@ -101,6 +101,11 @@ class WorkerPool:
         # Pending 👀 reactions from `acknowledge`; referenced until done so they aren't collected.
         self._acks: set[asyncio.Task[None]] = set()
 
+    @property
+    def light_slot_pool(self) -> SlotPool | None:
+        """Shared non-root light slot pool reused by background toolless tasks (e.g. retro)."""
+        return self._light_slots
+
     def wake(self) -> None:
         """Signal that new work is available."""
         self._wakeup.set()

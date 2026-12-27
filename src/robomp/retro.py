@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
 import shutil
-import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -38,7 +38,7 @@ from robomp.blame import (
 )
 from robomp.config import Settings
 from robomp.db import Database, RepoNoteRow
-from robomp.git_ops import git_env
+from robomp.git_ops import SECRET_ENV_KEYS
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, RepoInfo
 from robomp.notes import (
@@ -52,7 +52,8 @@ from robomp.notes import (
 )
 from robomp.provision import gateway_env
 from robomp.repo_config import NotesConfig
-from robomp.sandbox import SandboxManager, _safe_directory_env
+from robomp.sandbox import SandboxManager
+from robomp.slot_pool import SlotPool
 from robomp.worker import _build_extra_env
 
 log = logging.getLogger(__name__)
@@ -86,6 +87,7 @@ class RetroSynthesizer(Protocol):
         repo_dir: Path,
         default_branch: str,
         notes_config: NotesConfig,
+        slot_uid: int | None = None,
     ) -> RetroVerdict: ...
 
 
@@ -242,8 +244,64 @@ def build_record_retro_verdict_tool(captured: list[RetroVerdict]) -> HostTool[An
     )
 
 
+def _slot_isolation_required(settings: Settings) -> bool:
+    """Whether `omp` subprocesses must drop privileges to a non-root slot UID."""
+    return settings.slot_isolation == "enabled" or (settings.slot_isolation == "auto" and os.geteuid() == 0)
+
+
+def _default_retro_slot_uid(settings: Settings) -> int | None:
+    """Fallback slot UID for one-shot CLI invocations when no shared `SlotPool` is running."""
+    if not _slot_isolation_required(settings):
+        return None
+    if settings.light_slot_uids:
+        return settings.light_slot_uids[0]
+    if settings.work_slot_uids:
+        return settings.work_slot_uids[0]
+    return None
+
+
+def _prepare_retro_scratch(scratch_root: Path, slot_uid: int | None) -> tuple[Path, dict[str, str]]:
+    """Create an empty slot-private cwd, TMPDIR, and XDG tree for a toolless retro subprocess."""
+    cwd_dir = scratch_root / "cwd"
+    tmpdir = scratch_root / "tmp"
+    xdg_root = scratch_root / "xdg"
+    xdg_data = xdg_root / "data"
+    xdg_state = xdg_root / "state"
+    xdg_cache = xdg_root / "cache"
+    for directory in (cwd_dir, tmpdir, xdg_data / "omp", xdg_state / "omp", xdg_cache / "omp"):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    if slot_uid is not None and os.geteuid() == 0:
+        # Parent `_retro` dir only needs traverse (`+x`) so the slot UID can
+        # reach its private 0700 subdir without listing sibling runs.
+        try:
+            scratch_root.parent.chmod(0o711)
+        except OSError:
+            pass
+        for root, dirs, files in os.walk(scratch_root):
+            root_path = Path(root)
+            os.chown(root_path, slot_uid, slot_uid)
+            for name in dirs:
+                os.chown(root_path / name, slot_uid, slot_uid)
+            for name in files:
+                os.chown(root_path / name, slot_uid, slot_uid)
+        scratch_root.chmod(0o700)
+        cwd_dir.chmod(0o700)
+        tmpdir.chmod(0o700)
+
+    env = {
+        "TMPDIR": str(tmpdir),
+        "TMP": str(tmpdir),
+        "TEMP": str(tmpdir),
+        "XDG_DATA_HOME": str(xdg_data),
+        "XDG_STATE_HOME": str(xdg_state),
+        "XDG_CACHE_HOME": str(xdg_cache),
+    }
+    return cwd_dir, env
+
+
 class OmpRetroSynthesizer:
-    """Stage-2 synthesizer driving a bounded read-only `omp --mode rpc` subprocess."""
+    """Stage-2 synthesizer driving a toolless, slot-isolated `omp --mode rpc` subprocess."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -256,7 +314,12 @@ class OmpRetroSynthesizer:
         repo_dir: Path,
         default_branch: str,
         notes_config: NotesConfig,
+        slot_uid: int | None = None,
     ) -> RetroVerdict:
+        del repo_dir  # Stage-2 sees only the dossier; never expose repo files or git metadata to omp.
+        if _slot_isolation_required(self._settings) and slot_uid is None:
+            raise RuntimeError("refusing to run retro omp subprocess without slot_uid under active slot isolation")
+
         profile = self._settings.for_repo(dossier.repo)
         repo_info = RepoInfo(
             full_name=dossier.repo,
@@ -276,38 +339,31 @@ class OmpRetroSynthesizer:
         captured: list[RetroVerdict] = []
         verdict_tool = build_record_retro_verdict_tool(captured)
 
-        # Create an ephemeral detached worktree at `fix_sha` so the read-only
-        # retro subprocess never shares the `_pool` working tree.
+        # Ephemeral empty scratch tree: no git worktree, no repo files, no
+        # built-in tools, dropped to the acquired slot UID.
         tmp_parent = self._settings.workspace_root / "_retro"
         tmp_parent.mkdir(parents=True, exist_ok=True)
-        worktree_dir = Path(tempfile.mkdtemp(prefix=f"{dossier.fix_sha[:10]}-", dir=str(tmp_parent)))
-        worktree_created = False
+        scratch_root = Path(tempfile.mkdtemp(prefix=f"{dossier.fix_sha[:10]}-", dir=str(tmp_parent)))
         try:
-            add = subprocess.run(
-                ["git", "worktree", "add", "--detach", "--force", str(worktree_dir), dossier.fix_sha],
-                cwd=str(repo_dir),
-                env=git_env(),
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-                check=False,
-            )
-            if add.returncode == 0:
-                worktree_created = True
-                run_cwd = worktree_dir
-            else:
-                # Fallback for bare or standalone repos where worktree add is unavailable.
-                run_cwd = repo_dir
-
+            cwd_dir, slot_env = _prepare_retro_scratch(scratch_root, slot_uid)
             rpc_env = _build_extra_env(self._settings)
             rpc_env.update(gateway_env(self._settings.gateway))
-            rpc_env.update(_safe_directory_env(run_cwd))
+            rpc_env.update(slot_env)
+            for key in SECRET_ENV_KEYS:
+                rpc_env[key] = ""
 
             with RpcClient(
                 executable=self._settings.omp_command,
-                cwd=run_cwd,
+                cwd=cwd_dir,
                 env=rpc_env,
+                user=slot_uid,
+                group=slot_uid if slot_uid is not None else None,
+                extra_groups=[self._settings.slot_group] if slot_uid is not None else None,
+                tools=(),
                 no_session=True,
+                no_skills=True,
+                no_rules=True,
+                no_ui=True,
                 no_title=True,
                 model=chosen_model,
                 provider=chosen_provider,
@@ -326,16 +382,7 @@ class OmpRetroSynthesizer:
                         timeout=min(60.0, notes_config.task_timeout_seconds),
                     )
         finally:
-            if worktree_created:
-                subprocess.run(
-                    ["git", "worktree", "remove", "--force", str(worktree_dir)],
-                    cwd=str(repo_dir),
-                    env=git_env(),
-                    capture_output=True,
-                    timeout=30.0,
-                    check=False,
-                )
-            shutil.rmtree(worktree_dir, ignore_errors=True)
+            shutil.rmtree(scratch_root, ignore_errors=True)
 
         if not captured:
             return RetroVerdict(
@@ -357,12 +404,14 @@ class RetroService:
         github: GitHubBackend,
         sandbox: SandboxManager,
         synthesizer: RetroSynthesizer | None = None,
+        slot_pool: SlotPool | None = None,
     ) -> None:
         self._settings = settings
         self._db = db
         self._github = github
         self._sandbox = sandbox
         self._synthesizer: RetroSynthesizer = synthesizer or OmpRetroSynthesizer(settings)
+        self._slot_pool: SlotPool | None = slot_pool
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._inflight_shas: set[tuple[str, str]] = set()
 
@@ -376,6 +425,7 @@ class RetroService:
         trigger_override: str | None = None,
         force: bool = False,
         dry_run: bool = False,
+        slot_uid: int | None = None,
     ) -> RetroOutcome:
         """Synchronously run Stage 1 (+ Stage 2 unless `dry_run` or low-signal) for one commit."""
         profile = self._settings.for_repo(repo)
@@ -446,6 +496,7 @@ class RetroService:
                 dossier_markdown=dossier_md,
             )
 
+        effective_slot_uid = slot_uid if slot_uid is not None else _default_retro_slot_uid(self._settings)
         try:
             verdict = self._synthesizer.synthesize(
                 dossier=dossier,
@@ -453,6 +504,7 @@ class RetroService:
                 repo_dir=repo_dir,
                 default_branch=default_branch,
                 notes_config=notes_cfg,
+                slot_uid=effective_slot_uid,
             )
         except (RpcError, RpcProcessExitError, TimeoutError, Exception) as exc:
             top = dossier.culprits[0] if dossier.culprits else None
@@ -560,7 +612,18 @@ class RetroService:
             default_branch=default_branch,
             refresh=True,
         )
-        return await asyncio.to_thread(self._scan_pool_sync, repo, pool_dir, default_branch, notes_cfg)
+        slot_uid: int | None = None
+        acquired = False
+        if self._slot_pool is not None:
+            slot_uid = await self._slot_pool.acquire()
+            acquired = True
+        try:
+            return await asyncio.to_thread(
+                self._scan_pool_sync, repo, pool_dir, default_branch, notes_cfg, slot_uid=slot_uid
+            )
+        finally:
+            if acquired and self._slot_pool is not None:
+                self._slot_pool.release(slot_uid)
 
     def _scan_pool_sync(
         self,
@@ -568,6 +631,8 @@ class RetroService:
         pool_dir: Path,
         default_branch: str,
         notes_cfg: NotesConfig,
+        *,
+        slot_uid: int | None = None,
     ) -> int:
         ref = f"origin/{default_branch}"
         head_sha = resolve_ref_sha(pool_dir, ref)
@@ -607,6 +672,7 @@ class RetroService:
                     sha,
                     repo_dir=pool_dir,
                     default_branch=default_branch,
+                    slot_uid=slot_uid,
                 )
             finally:
                 self._inflight_shas.discard(key)
@@ -665,14 +731,24 @@ class RetroService:
                 refresh=True,
             )
             trigger = "pr_merged" if (bot_authored or tracked) else None
-            outcome = await asyncio.to_thread(
-                self.analyze_commit,
-                repo,
-                merge_commit_sha,
-                repo_dir=pool_dir,
-                default_branch=repo_info.default_branch,
-                trigger_override=trigger,
-            )
+            slot_uid: int | None = None
+            acquired = False
+            if self._slot_pool is not None:
+                slot_uid = await self._slot_pool.acquire()
+                acquired = True
+            try:
+                outcome = await asyncio.to_thread(
+                    self.analyze_commit,
+                    repo,
+                    merge_commit_sha,
+                    repo_dir=pool_dir,
+                    default_branch=repo_info.default_branch,
+                    trigger_override=trigger,
+                    slot_uid=slot_uid,
+                )
+            finally:
+                if acquired and self._slot_pool is not None:
+                    self._slot_pool.release(slot_uid)
             log.info(
                 "retro merged pr complete",
                 extra={

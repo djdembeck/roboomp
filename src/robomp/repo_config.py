@@ -590,7 +590,7 @@ class NotesConfig(_Frozen):
     """`[notes]`: post-merge regression blame analysis and per-repo institutional memory."""
 
     enabled: bool = True
-    retro_enabled: bool = True
+    retro_enabled: bool = False
     max_commits_per_scan: int = Field(10, ge=1, le=200)
     max_notes_per_file: int = Field(4, ge=1, le=20)
     max_notes_per_dir: int = Field(10, ge=1, le=50)

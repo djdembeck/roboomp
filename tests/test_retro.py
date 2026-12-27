@@ -15,16 +15,19 @@ from click.testing import CliRunner
 from fastapi.testclient import TestClient
 from omp_rpc import HostToolContext, RpcCommandError
 
-from robomp.blame import FixDossier
+from robomp import retro as retro_module
+from robomp.blame import FixDossier, build_fix_dossier
 from robomp.cli import main as cli_main
 from robomp.config import Settings
 from robomp.db import Database, RepoNoteRow, close_database
+from robomp.git_ops import SECRET_ENV_KEYS
 from robomp.github_client import GitHubClient, RepoInfo
 from robomp.notes import RetroVerdict
-from robomp.repo_config import NotesConfig
-from robomp.retro import RetroService, build_record_retro_verdict_tool
+from robomp.repo_config import NotesConfig, RepoProfile
+from robomp.retro import OmpRetroSynthesizer, RetroService, build_record_retro_verdict_tool
 from robomp.sandbox import LocalGitTransport, SandboxManager
 from robomp.server import create_app
+from robomp.slot_pool import SlotPool
 from tests.paused_pool import PausedPoolFactory
 
 
@@ -74,6 +77,7 @@ class _FakeSynthesizer:
     def __init__(self, handler: Any) -> None:
         self._handler = handler
         self.calls: list[str] = []
+        self.slot_uids: list[int | None] = []
 
     def synthesize(
         self,
@@ -83,8 +87,10 @@ class _FakeSynthesizer:
         repo_dir: Path,
         default_branch: str,
         notes_config: NotesConfig,
+        slot_uid: int | None = None,
     ) -> RetroVerdict:
         self.calls.append(dossier.fix_sha)
+        self.slot_uids.append(slot_uid)
         return self._handler(dossier, existing_notes)
 
 
@@ -195,7 +201,9 @@ def test_retro_service_create_update_dedup_and_scan(tmp_path: Path, settings: Se
     assert service._scan_pool_sync("octo/widget", repo_dir, "main", NotesConfig()) == 0
 
 
-async def test_notify_merged_pr_skips_non_fix_and_runs_on_fix(tmp_path: Path, settings: Settings, db: Database) -> None:
+async def test_notify_merged_pr_respects_opt_in_and_slot_pool(
+    tmp_path: Path, settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo_dir, fix1, _fix2 = _seed_git_repo(tmp_path)
     # Prepare bare remote + pool clone under sandbox root.
     bare = tmp_path / "origin.git"
@@ -218,9 +226,32 @@ async def test_notify_merged_pr_skips_non_fix_and_runs_on_fix(tmp_path: Path, se
 
     gh = _StubGitHub(token="t", transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
     sandbox = SandboxManager(settings.workspace_root, transport=LocalGitTransport(token=None))
-    service = RetroService(settings=settings, db=db, github=gh, sandbox=sandbox, synthesizer=synth)
+    slot_pool = SlotPool((2011,))
+    service = RetroService(settings=settings, db=db, github=gh, sandbox=sandbox, synthesizer=synth, slot_pool=slot_pool)
 
-    # Contributor non-fix PR is skipped immediately without cloning.
+    # Safe default: `retro_enabled` is False, so merged PRs and tip scans do nothing.
+    assert NotesConfig().retro_enabled is False
+    assert (
+        await service.notify_merged_pr(
+            "octo/widget",
+            merge_commit_sha=fix1,
+            pr_number=87,
+            pr_title="fix(browser): clean owned profile dir on exit",
+            pr_author="contributor",
+        )
+        is None
+    )
+    assert await service.scan_repo("octo/widget") == 0
+    assert synth.calls == []
+
+    # Opt in for this repo.
+    monkeypatch.setattr(
+        Settings,
+        "for_repo",
+        lambda _self, _repo: RepoProfile(notes=NotesConfig(enabled=True, retro_enabled=True)),
+    )
+
+    # Contributor non-fix PR is still skipped without cloning or touching slots.
     skipped = await service.notify_merged_pr(
         "octo/widget",
         merge_commit_sha=fix1,
@@ -231,7 +262,7 @@ async def test_notify_merged_pr_skips_non_fix_and_runs_on_fix(tmp_path: Path, se
     assert skipped is None
     assert synth.calls == []
 
-    # Merged fix PR runs retro and logs negative verdict without creating a note.
+    # Merged fix PR acquires a slot UID, passes it to synthesize, and releases it.
     ran = await service.notify_merged_pr(
         "octo/widget",
         merge_commit_sha=fix1,
@@ -241,8 +272,120 @@ async def test_notify_merged_pr_skips_non_fix_and_runs_on_fix(tmp_path: Path, se
     )
     assert ran is not None
     assert ran.status == "skipped_verdict"
+    assert synth.slot_uids == [2011]
     assert db.list_repo_notes("octo/widget") == []
     assert len(db.list_retro_runs("octo/widget")) == 1
+    # Slot was returned to the pool.
+    reacquired = await slot_pool.acquire()
+    assert reacquired == 2011
+    slot_pool.release(reacquired)
+
+
+def test_omp_retro_synthesizer_runs_toolless_in_empty_slot_dir(
+    tmp_path: Path, settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, fix1, _fix2 = _seed_git_repo(tmp_path)
+    dossier = build_fix_dossier(repo_dir, "octo/widget", fix1, db=db, bot_login=settings.bot_login)
+    assert dossier is not None
+
+    # Populate secrets in process env to ensure every SECRET_ENV_KEYS entry is scrubbed.
+    for key in SECRET_ENV_KEYS:
+        monkeypatch.setenv(key, f"secret-{key}")
+
+    observed: dict[str, Any] = {}
+
+    class _FakeRpcClient:
+        def __init__(self, **kwargs: Any) -> None:
+            observed.update(kwargs)
+            cwd = Path(kwargs["cwd"])
+            observed["cwd_existed_during_run"] = cwd.is_dir()
+            observed["cwd_entries_during_run"] = list(cwd.iterdir())
+            self._custom_tools = kwargs.get("custom_tools") or ()
+
+        def __enter__(self) -> _FakeRpcClient:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def prompt_and_wait(self, _prompt: str, *, timeout: float) -> None:
+            del timeout
+            ctx = HostToolContext(
+                tool_call_id="retro-fake", _cancel_event=threading.Event(), _send_update=lambda _p: None
+            )
+            self._custom_tools[0].execute(
+                {"origin_kind": "inconclusive", "should_record": False, "summary": "verified sandbox"},
+                ctx,
+            )
+
+    monkeypatch.setattr(retro_module, "RpcClient", _FakeRpcClient)
+
+    synthesizer = OmpRetroSynthesizer(settings)
+    verdict = synthesizer.synthesize(
+        dossier=dossier,
+        existing_notes=(),
+        repo_dir=repo_dir,
+        default_branch="main",
+        notes_config=NotesConfig(retro_enabled=True),
+        slot_uid=2009,
+    )
+    assert verdict.origin_kind == "inconclusive"
+    assert verdict.should_record is False
+    # Zero built-in tools / extensions / skills / rules / session / UI; only record_retro_verdict.
+    assert observed["tools"] == ()
+    assert observed["no_session"] is True
+    assert observed["no_skills"] is True
+    assert observed["no_rules"] is True
+    assert observed["no_ui"] is True
+    assert observed["no_title"] is True
+    assert observed["extra_args"] == ("--no-extensions",)
+    assert [t.name for t in observed["custom_tools"]] == ["record_retro_verdict"]
+    # Dropped to slot UID.
+    assert observed["user"] == 2009
+    assert observed["group"] == 2009
+    assert observed["extra_groups"] == [settings.slot_group]
+    # Empty scratch cwd (never repo_dir, no .git), cleaned up on exit.
+    cwd = Path(observed["cwd"])
+    assert cwd != repo_dir
+    assert observed["cwd_existed_during_run"] is True
+    assert observed["cwd_entries_during_run"] == []
+    assert not cwd.exists()
+    # Every secret env key is scrubbed to empty string; TMPDIR/XDG stay inside scratch root.
+    rpc_env = observed["env"]
+    for key in SECRET_ENV_KEYS:
+        assert rpc_env.get(key) == ""
+    assert Path(rpc_env["TMPDIR"]).parent == cwd.parent
+    assert Path(rpc_env["XDG_CACHE_HOME"]).is_relative_to(cwd.parent)
+
+
+def test_omp_retro_synthesizer_fails_closed_without_slot_uid(
+    tmp_path: Path, settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, fix1, _fix2 = _seed_git_repo(tmp_path)
+    dossier = build_fix_dossier(repo_dir, "octo/widget", fix1, db=db, bot_login=settings.bot_login)
+    assert dossier is not None
+
+    monkeypatch.setattr(settings, "slot_isolation", "enabled")
+    spawned = False
+
+    def _boom(**_kwargs: Any) -> Any:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("RpcClient must not be spawned when slot_uid is missing")
+
+    monkeypatch.setattr(retro_module, "RpcClient", _boom)
+
+    synthesizer = OmpRetroSynthesizer(settings)
+    with pytest.raises(RuntimeError, match="without slot_uid"):
+        synthesizer.synthesize(
+            dossier=dossier,
+            existing_notes=(),
+            repo_dir=repo_dir,
+            default_branch="main",
+            notes_config=NotesConfig(retro_enabled=True),
+            slot_uid=None,
+        )
+    assert spawned is False
 
 
 def test_notes_http_api_and_cli(tmp_path: Path, settings: Settings) -> None:

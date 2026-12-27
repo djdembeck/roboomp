@@ -198,7 +198,13 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
         slot_group=settings.slot_group,
     )
     pool = pool_factory(settings, db, github, sandbox, git_transport)
-    retro = RetroService(settings=settings, db=db, github=github, sandbox=sandbox)
+    retro = RetroService(
+        settings=settings,
+        db=db,
+        github=github,
+        sandbox=sandbox,
+        slot_pool=getattr(pool, "light_slot_pool", None),
+    )
     if hasattr(pool, "retro"):
         pool.retro = retro
     retro_scheduler = RetroScheduler(settings=settings, service=retro)
