@@ -42,6 +42,12 @@ jobs:
       - name: Pytest
         run: pytest
 
+      # Slot isolation only exists for root on Linux; these replay attacks on the clone pool as real uids.
+      - name: Pool isolation
+        run: >-
+          sudo env ROBOMP_PERMISSION_E2E=1 "$(command -v python)" -m pytest -p no:cacheprovider
+          tests/test_permissions_e2e.py -k "root or pool_user"
+
   web:
     runs-on: ubuntu-latest
     steps:

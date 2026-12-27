@@ -25,7 +25,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from robomp.db import Database, RepoNoteRow
-from robomp.git_ops import git_env
+from robomp.git_ops import pool_run_kwargs
 from robomp.repo_config import NotesConfig
 
 _GIT_TIMEOUT_SECONDS = 30.0
@@ -152,13 +152,13 @@ def _run_git(
     return subprocess.run(
         ["git", *args],
         cwd=str(repo_dir),
-        env=git_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
         check=False,
+        **pool_run_kwargs(repo_dir),
     )
 
 

@@ -61,6 +61,11 @@ for i in $(seq 1 "$MAX_SLOTS"); do
     /usr/sbin/usermod -g "$slot_user" -a -G "$SLOT_GROUP" "$slot_user"
 done
 
+# Git in the clone pools runs as this user, never as root: slots write there.
+# Its uid is the shared group's gid, which no slot has.
+id -u "${SLOT_GROUP}-pool" >/dev/null 2>&1 \
+    || /usr/sbin/useradd -u "$((SLOT_UID_BASE - 1))" -g "$SLOT_GROUP" -M -N -s /usr/sbin/nologin "${SLOT_GROUP}-pool"
+
 if [ "$is_proxy_role" -eq 1 ]; then
     exec "$@"
 fi
@@ -74,23 +79,10 @@ share_with_slots() {
     find "$@" -type f ! -perm /111 -exec chmod 0660 {} +
 }
 
-# Root runs git in the clone pools, and git executes programs its config names,
-# so slots may read each pool's config, hooks and info but never replace them.
-# Matches _share_git_metadata_with_slots in src/robomp/sandbox.py.
-seal_pools() {
-    chmod g-w "$WORKSPACE_ROOT/_pool"
-    find "$WORKSPACE_ROOT/_pool" -mindepth 2 -maxdepth 2 -type d -name .git | while IFS= read -r git_dir; do
-        chmod g-w "$(dirname "$git_dir")"
-        chmod +t "$git_dir"
-        for sealed in config index hooks info; do
-            [ ! -e "$git_dir/$sealed" ] || chmod -R g-w "$git_dir/$sealed"
-        done
-    done
-}
-
 mkdir -p "$WORKSPACE_ROOT/_pool" "$LOG_DIR"
+# SandboxManager takes the pools' config and hooks back from this group before
+# any slot runs (`_seal_pool` in src/robomp/sandbox.py).
 share_with_slots "$WORKSPACE_ROOT/_pool"
-seal_pools
 chmod 0700 "$LOG_DIR"
 
 # Artifact cache: orchestrator-only store of verified build outputs; slots

@@ -7,7 +7,8 @@ import platform
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import cast
 
@@ -17,6 +18,7 @@ from robomp import host_tools
 from robomp.artifact_cache import ArtifactCache
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.db import Database
+from robomp.git_ops import GitCommandError, pool_identity
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IssueInfo, RepoInfo
 from robomp.repo_config import ArtifactCacheSpec, GateSpec, PrivateCacheSpec, RepoProfile, WorkspaceConfig
@@ -399,6 +401,104 @@ def test_slot_cannot_make_root_git_run_its_code(
     head = host_tools._guarded_push_branch(bindings, {}, "gh_push_branch", renamed)
     assert _git(["--git-dir", str(upstream_repo), "rev-parse", renamed], cwd=slot_tmp_path).stdout.strip() == head
     _ensure_workspace(workspaces, upstream_repo, number=202, slot_uid=_SLOT_TWO)
+
+
+def _plant_commondir(git_dir: Path, tmp: Path, _first: Workspace) -> str:
+    return (
+        f"cp -r {git_dir} {tmp}/evil; git config -f {tmp}/evil/config filter.x.smudge 'id -u >> {tmp}/ran; cat';"
+        f" rm -f {git_dir}/commondir; echo {tmp}/evil > {git_dir}/commondir"
+    )
+
+
+def _plant_submodule(git_dir: Path, tmp: Path, _first: Workspace) -> str:
+    config = f"git config -f {git_dir}/modules/sub/config"
+    return (
+        f"mkdir -p {git_dir}/modules && git init -q --bare {git_dir}/modules/sub;"
+        f" {config} remote.origin.url {tmp}/upstream.git;"
+        f" {config} remote.origin.uploadpack 'id -u >> {tmp}/ran; git-upload-pack'"
+    )
+
+
+def _plant_reflog(git_dir: Path, tmp: Path, _first: Workspace) -> str:
+    log = f"{git_dir}/logs/refs/remotes/origin/main"
+    return f"mkdir -p $(dirname {log}); rm -f {log}; ln -s {tmp}/victim {log}"
+
+
+def _plant_worktree_lock(git_dir: Path, tmp: Path, first: Workspace) -> str:
+    metadata = (first.repo_dir / ".git").read_text(encoding="utf-8").removeprefix("gitdir: ").strip()
+    return f"rm -f {metadata}/locked; ln -s {tmp}/victim {metadata}/locked"
+
+
+def _plant_alternates(git_dir: Path, tmp: Path, _first: Workspace) -> str:
+    info = f"{git_dir}/objects/info"
+    return f"mkdir -p {info}; rm -f {info}/alternates; ln -s {tmp}/victim {info}/alternates"
+
+
+@pytest.mark.parametrize(
+    "plant", [_plant_commondir, _plant_submodule, _plant_reflog, _plant_worktree_lock, _plant_alternates]
+)
+def test_what_a_slot_plants_never_acts_as_root(
+    plant: Callable[[Path, Path, Workspace], str],
+    slot_tmp_path: Path,
+    upstream_repo: Path,
+    db: Database,
+    tool_loop: asyncio.AbstractEventLoop,
+) -> None:
+    """A slot may write in the pool, so preparing the next issue there must neither run its code nor touch root's files."""
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        pytest.skip("needs Linux root to drop to a slot uid")
+    slot_tmp_path.chmod(0o777)
+    victim = slot_tmp_path / "victim"
+    victim.write_text("/tmp\n/gone\n", encoding="utf-8")
+    victim.chmod(0o644)
+    seed = slot_tmp_path / "seed"
+    # The pull request's own contribution: route every file through a filter, and name a submodule.
+    (seed / ".gitattributes").write_text("* filter=x\n", encoding="utf-8")
+    (seed / ".gitmodules").write_text('[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n', encoding="utf-8")
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    _git(["add", ".gitattributes", ".gitmodules"], cwd=seed)
+    _git([*identity, "commit", "-m", "attributes"], cwd=seed)
+    _git(["push", "origin", "main"], cwd=seed)
+    workspaces = slot_tmp_path / "workspaces"
+    first = _ensure_workspace(workspaces, upstream_repo, number=301, slot_uid=_SLOT_ONE)
+    bindings = _bindings(db=db, tool_loop=tool_loop, workspace=first, upstream=upstream_repo, slot_uid=_SLOT_ONE)
+
+    host_tools._run_repo_command(bindings, ["sh", "-c", plant(first.pool_dir / ".git", slot_tmp_path, first)])
+    _git(["update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},sub"], cwd=seed)
+    _git([*identity, "commit", "-m", "next"], cwd=seed)
+    _git(["push", "origin", "main"], cwd=seed)
+    for number, slot in ((301, _SLOT_ONE), (302, _SLOT_TWO)):
+        # Refusing to work in a tampered pool is fine; acting on it as root is not.
+        with suppress(GitCommandError):
+            _ensure_workspace(workspaces, upstream_repo, number=number, slot_uid=slot)
+
+    assert not (slot_tmp_path / "ran").exists(), (slot_tmp_path / "ran").read_text()
+    assert victim.read_text(encoding="utf-8") == "/tmp\n/gone\n"
+
+
+def test_slot_cannot_reach_the_pool_user(slot_tmp_path: Path, upstream_repo: Path) -> None:
+    """The pool's git carries the forge token in its environment."""
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        pytest.skip("needs Linux root to drop to a slot uid")
+    first = _ensure_workspace(slot_tmp_path / "workspaces", upstream_repo, number=401, slot_uid=_SLOT_ONE)
+    as_pool = pool_identity(first.pool_dir)
+    assert as_pool["user"] not in (0, _SLOT_ONE, _SLOT_TWO)
+    with subprocess.Popen(["sleep", "30"], env={"TOKEN": "x", "PATH": os.environ["PATH"]}, **as_pool) as proc:
+        try:
+            for probe in (f"kill -0 {proc.pid}", f"cat /proc/{proc.pid}/environ"):
+                denied = subprocess.run(
+                    ["sh", "-c", probe],
+                    user=_SLOT_ONE,
+                    group=_SLOT_ONE,
+                    extra_groups=[_SHARED_OMP_GID],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert denied.returncode != 0, probe
+                assert denied.stdout == ""
+        finally:
+            proc.kill()
 
 
 def _prepare_shared_artifact_cache(slot_tmp_path: Path) -> ArtifactCache:

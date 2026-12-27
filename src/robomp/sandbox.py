@@ -23,9 +23,11 @@ There are four ownership zones on disk; do not let them blur:
    `ensure_workspace` + `_chown_workspace` are the single point of truth for
    this zone — no other helper sets ownership inside `ws_root`.
 2. **Clone pool** (`/data/workspaces/_pool/<owner>__<repo>/`): genuinely
-   multi-slot. Owned by `root:<slot_group>` (default `omp`, gid 2000) with
-   setgid `02770`; cross-slot writes are bridged by
-   `_share_git_metadata_with_slots`.
+   multi-slot, so root never runs git in it. Its git runs as an unprivileged
+   user whose uid is the slot group's gid (default `omp`, 2000). Everything
+   git obeys (`config`, `commondir`, hooks) is root's and read-only for slots
+   and that user; slots write only refs, logs, objects and worktree metadata.
+   `_seal_pool` and `_share_git_metadata_with_slots` keep it that way.
 3. **Shared tool caches** (`[[workspace.shared_caches]]` in `robomp.toml`):
    multi-slot. Owned by `root:<slot_group>` with setgid `02770`; provisioned
    by the deploy (e.g. `entrypoint.sh`). With `per_slot = true` each slot UID
@@ -55,6 +57,7 @@ import stat
 import subprocess
 import threading
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -65,6 +68,8 @@ from robomp.git_ops import (
     GitCommandError,
     PushResult,
     git_env,
+    pool_identity,
+    pool_run_kwargs,
     redact_credentials,
 )
 from robomp.git_ops import (
@@ -181,9 +186,10 @@ def rename_workspace_branch(
     """Rename the workspace's local branch to ``<branch_prefix>/<hex>/<new_slug>``.
 
     The 8-hex disambiguator stays untouched; only the trailing slug after
-    the second `/` changes. Runs ``git branch -m`` in the pool, because it
-    rewrites the shared config that slots may not change, and mutates
-    ``workspace.branch`` in place.
+    the second `/` changes. Moves the ref in the pool and the worktree's
+    ``HEAD`` as its slot, instead of ``git branch -m``, which also rewrites
+    the shared config that only root may change. Mutates ``workspace.branch``
+    in place.
 
     Idempotent when the computed branch already matches ``workspace.branch``.
     Raises ``ValueError`` for syntactically invalid slugs or for a
@@ -212,7 +218,17 @@ def rename_workspace_branch(
             new_branch,
         )
         return workspace.branch
-    _run(["git", "branch", "-m", workspace.branch, new_branch], cwd=workspace.pool_dir)
+    old_ref, new_ref = f"refs/heads/{workspace.branch}", f"refs/heads/{new_branch}"
+    # An empty old value makes git refuse a name that is already taken.
+    _run(["git", "update-ref", new_ref, old_ref, ""], cwd=workspace.pool_dir)
+    as_slot: dict[str, Any] = {"env": git_env(workspace.repo_dir), **_slot_subprocess_kwargs(slot_uid)}
+    head = _safe_run(["git", "symbolic-ref", "--quiet", "HEAD"], cwd=workspace.repo_dir, **as_slot)
+    if head.stdout.strip() == old_ref:
+        move = ["git", "symbolic-ref", "HEAD", new_ref]
+        moved = _safe_run(move, cwd=workspace.repo_dir, **as_slot)
+        if moved.returncode != 0:
+            raise GitCommandError(move, moved.returncode, moved.stdout, moved.stderr)
+    _run(["git", "update-ref", "-d", old_ref], cwd=workspace.pool_dir)
     _share_git_metadata_with_slots(workspace.repo_dir, slot_uid)
     workspace.branch = new_branch
     return new_branch
@@ -379,7 +395,14 @@ def _safe_run(
     env: Mapping[str, str] | None = None,
     **kwargs: Any,
 ) -> subprocess.CompletedProcess[str]:
-    """Run git without raising; caller decides on returncode. Credentials are redacted from any captured output."""
+    """Run git without raising; caller decides on returncode. Credentials are redacted from any captured output.
+
+    Without `env`, `cwd` is a clone pool and git runs as that pool's user.
+    """
+    if env is not None:
+        kwargs["env"] = env
+    elif cwd is not None:
+        kwargs = pool_run_kwargs(cwd) | kwargs
     try:
         proc = subprocess.run(
             cmd,
@@ -388,7 +411,6 @@ def _safe_run(
             capture_output=True,
             text=True,
             timeout=timeout,
-            env=git_env() if env is None else env,
             **kwargs,
         )
     except subprocess.TimeoutExpired as exc:
@@ -405,19 +427,19 @@ def _safe_run(
 def _run(
     cmd: list[str],
     *,
-    cwd: Path | None = None,
+    cwd: Path,
     timeout: float | None = _DEFAULT_SANDBOX_SUBPROCESS_TIMEOUT,
 ) -> subprocess.CompletedProcess[str]:
-    """Run git in the pool, raising `GitCommandError` on failure or timeout."""
+    """Run git in the pool `cwd` as its user, raising `GitCommandError` on failure or timeout."""
     try:
         proc = subprocess.run(
             cmd,
-            cwd=str(cwd) if cwd else None,
+            cwd=str(cwd),
             check=False,
             capture_output=True,
             text=True,
             timeout=timeout,
-            env=git_env(),
+            **pool_run_kwargs(cwd),
         )
     except subprocess.TimeoutExpired as exc:
         raise GitCommandError(cmd, 124, "", f"git timed out after {timeout:.0f}s") from exc
@@ -429,18 +451,39 @@ def _run(
 _WORKTREE_LOCK_REASON = "robomp workspace"
 
 
-def _worktree_gitdir(repo_dir: Path) -> Path | None:
-    """The pool-side metadata directory of a worktree, or None when it is missing or another worktree's.
+def _worktree_gitdir(repo_dir: Path, pool: Path) -> Path | None:
+    """The metadata directory of a worktree in `pool`, or None when it is missing, elsewhere or another worktree's.
 
     Git reuses freed names (`repo`, `repo1`, …), so a checkout whose metadata
-    was pruned can end up pointing at a newer worktree's.
+    was pruned can end up pointing at a newer worktree's. The slot owns the
+    `.git` file, which can therefore name any directory.
     """
     try:
-        gitdir = Path((repo_dir / ".git").read_text(encoding="utf-8").strip().removeprefix("gitdir: "))
-        owner = (gitdir / "gitdir").read_text(encoding="utf-8").strip()
+        marker = (repo_dir / ".git").read_text(encoding="utf-8", errors="replace").strip()
+        gitdir = Path(marker.removeprefix("gitdir: ")).resolve()
+        if gitdir.parent != (_common_dir(pool) / "worktrees").resolve():
+            return None
+        owner = (gitdir / "gitdir").read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return None
     return gitdir if os.path.realpath(owner) == os.path.realpath(repo_dir / ".git") else None
+
+
+def _lock_worktree(gitdir: Path) -> None:
+    """Lock a worktree like `git worktree lock`. Slots can write in `gitdir`, so no symlink is followed."""
+    dir_fd = os.open(gitdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open("locked", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o660, dir_fd=dir_fd)
+    except FileExistsError:
+        return
+    finally:
+        os.close(dir_fd)
+    with os.fdopen(fd, "w", encoding="utf-8") as lock:
+        lock.write(_WORKTREE_LOCK_REASON)
+
+
+def _common_dir(pool: Path) -> Path:
+    return pool / ".git" if (pool / ".git").exists() else pool
 
 
 def _forget_worktree(pool: Path, repo_dir: Path) -> None:
@@ -449,9 +492,8 @@ def _forget_worktree(pool: Path, repo_dir: Path) -> None:
     `git worktree prune` skips locked entries, and an interrupted `add` leaves
     its entry locked.
     """
-    common = pool / ".git" if (pool / ".git").exists() else pool
     target = os.path.realpath(repo_dir / ".git")
-    for owner in common.glob("worktrees/*/gitdir"):
+    for owner in _common_dir(pool).glob("worktrees/*/gitdir"):
         if os.path.realpath(owner.read_text(encoding="utf-8").strip()) == target:
             shutil.rmtree(owner.parent)
 
@@ -463,6 +505,10 @@ def _worktree_add(add_cmd: list[str], *, pool: Path, repo_dir: Path) -> None:
     agent's `git worktree prune` would take every other one for deleted.
     """
     _forget_worktree(pool, repo_dir)
+    if identity := pool_identity(pool):
+        # The pool's user writes the checkout; `_chown_workspace` hands it to the slot afterwards.
+        os.chown(repo_dir.parent, identity["user"], identity["group"])
+        repo_dir.parent.chmod(0o700)
     split = add_cmd.index("add") + 1
     try:
         _run([*add_cmd[:split], "--lock", "--reason", _WORKTREE_LOCK_REASON, *add_cmd[split:]], cwd=pool)
@@ -721,45 +767,112 @@ def _provision_runtime_dirs(ws_root: Path, *, workspace_config: WorkspaceConfig 
             (xdg_root / "cache" / pc.relpath).mkdir(parents=True, exist_ok=True)
 
 
-def _grant_group_bits(path: Path, *, gid: int, bits: int) -> None:
+_SHARED_DIR_BITS = stat.S_IRWXG | stat.S_ISGID
+_SEALED_DIR_BITS = stat.S_IRGRP | stat.S_IXGRP | stat.S_ISGID
+_NO_WRITE = stat.S_IWGRP | stat.S_IWOTH
+
+
+def _set_access(
+    path: Path | str, *, gid: int, uid: int = -1, add: int = 0, drop: int = 0, dir_fd: int | None = None
+) -> None:
+    """chown and chmod one file or directory, never through a symlink.
+
+    Slots can swap names in the directories root walks here, so the change
+    goes to a descriptor opened with O_NOFOLLOW and not to the path.
+    """
     try:
-        st = path.lstat()
+        st = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         return
-    if stat.S_ISLNK(st.st_mode):
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
         return
-    os.chown(path, -1, gid)
-    path.chmod(stat.S_IMODE(st.st_mode) | bits)
-
-
-def _grant_tree(path: Path, *, gid: int, files_group_writable: bool) -> None:
-    if not path.exists():
+    mode = stat.S_IMODE(st.st_mode)
+    if uid in (-1, st.st_uid) and gid == st.st_gid and (mode | add) & ~drop == mode:
         return
-    if path.is_file():
-        bits = stat.S_IRGRP | (stat.S_IWGRP if files_group_writable else 0)
-        _grant_group_bits(path, gid=gid, bits=bits)
-        return
-    for root, dirs, files in os.walk(path, followlinks=False):
-        root_path = Path(root)
-        _grant_group_bits(root_path, gid=gid, bits=stat.S_IRWXG | stat.S_ISGID)
-        for dirname in dirs:
-            _grant_group_bits(root_path / dirname, gid=gid, bits=stat.S_IRWXG | stat.S_ISGID)
-        file_bits = stat.S_IRGRP | (stat.S_IWGRP if files_group_writable else 0)
-        for filename in files:
-            _grant_group_bits(root_path / filename, gid=gid, bits=file_bits)
-
-
-def _seal(path: Path, *, gid: int) -> None:
-    """Make one path root-owned and read-only for the slots."""
     try:
-        st = path.lstat()
-    except FileNotFoundError:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP):
+            return
+        raise
+    try:
+        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, (mode | add) & ~drop)
+    finally:
+        os.close(fd)
+
+
+def _set_tree_access(path: Path, *, gid: int, uid: int = -1, dirs: int, files: int, drop: int = 0) -> None:
+    """`_set_access` for a whole tree, with separate bits to add for directories and files."""
+    _set_access(path, uid=uid, gid=gid, add=dirs, drop=drop)
+    for _, dirnames, filenames, dir_fd in os.fwalk(path):
+        for name in dirnames:
+            _set_access(name, uid=uid, gid=gid, add=dirs, drop=drop, dir_fd=dir_fd)
+        for name in filenames:
+            _set_access(name, uid=uid, gid=gid, add=files, drop=drop, dir_fd=dir_fd)
+
+
+# What git obeys in a pool: root's, and always present, because the sticky bit
+# on `.git` stops a slot from replacing an entry but not from adding one.
+_SEALED_POOL_DIRS = ("hooks", "info", "modules")
+# What slots write, with whether the files in it are rewritten in place.
+_SHARED_POOL_DIRS = (("objects", False), ("refs", True), ("logs", True), ("worktrees", True))
+# Lock files a slot's own `git branch -D` or `git stash pop` creates next to them.
+_SLOT_POOL_FILES = frozenset({"packed-refs.lock", "packed-refs.new"})
+
+
+def _claim_pool_dir(path: Path, owners: tuple[int, int]) -> None:
+    """Create a pool directory; raises `PermissionError` when a slot got there first."""
+    with suppress(FileExistsError):
+        path.mkdir(mode=0o750)
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid not in owners:
+        raise PermissionError(errno.EPERM, "clone pool entry was planted by a slot", str(path))
+
+
+def _seal_pool(pool: Path) -> None:
+    """Take everything git obeys in `pool` away from the slots, before any git runs there.
+
+    `config` names programs to run and `commondir` redirects git to another
+    config. `commondir` is normally absent from a main repository; a root-owned
+    one that points at the pool itself keeps a slot from supplying it.
+    Raises `PermissionError` when a slot wins a race for an entry.
+    """
+    identity = pool_identity(pool)
+    git_dir = pool / ".git"
+    if not identity or not git_dir.is_dir():
         return
-    if stat.S_ISLNK(st.st_mode):
-        return
-    os.chown(path, os.geteuid(), gid)
-    readable = stat.S_IRGRP | (stat.S_IXGRP if stat.S_ISDIR(st.st_mode) else 0)
-    path.chmod((stat.S_IMODE(st.st_mode) | readable) & ~(stat.S_IWGRP | stat.S_IWOTH))
+    uid, gid = identity["user"], identity["group"]
+    _set_access(pool, uid=0, gid=gid, add=_SEALED_DIR_BITS, drop=_NO_WRITE)
+    _set_access(git_dir, uid=0, gid=gid, add=_SHARED_DIR_BITS | stat.S_ISVTX, drop=stat.S_IRWXO)
+
+    with os.scandir(git_dir) as listing:
+        entries = [(entry.name, entry.stat(follow_symlinks=False)) for entry in listing]
+    for name, st in entries:
+        if st.st_uid not in (0, uid) and name not in _SLOT_POOL_FILES:
+            log.warning("removing pool entry planted by a slot", extra={"pool": str(pool), "entry": name})
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(git_dir / name)
+            else:
+                (git_dir / name).unlink(missing_ok=True)
+        elif stat.S_ISREG(st.st_mode):
+            owner = 0 if name in ("config", "commondir") else uid
+            _set_access(git_dir / name, uid=owner, gid=gid, add=stat.S_IRGRP, drop=_NO_WRITE)
+
+    marker = git_dir / "commondir"
+    if marker.is_symlink() or not marker.exists() or marker.read_bytes() != b".\n":
+        marker.unlink(missing_ok=True)
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+        with os.fdopen(fd, "wb") as out:
+            out.write(b".\n")
+        _set_access(marker, uid=0, gid=gid, add=stat.S_IRGRP, drop=_NO_WRITE)
+    for name in _SEALED_POOL_DIRS:
+        _claim_pool_dir(git_dir / name, (0, uid))
+        _set_tree_access(git_dir / name, uid=0, gid=gid, dirs=_SEALED_DIR_BITS, files=stat.S_IRGRP, drop=_NO_WRITE)
+    for name, _ in _SHARED_POOL_DIRS:
+        _claim_pool_dir(git_dir / name, (0, uid))
+        _set_access(git_dir / name, uid=uid, gid=gid, add=_SHARED_DIR_BITS)
 
 
 def _resolve_worktree_git_dirs(repo_dir: Path) -> tuple[Path, Path] | None:
@@ -787,12 +900,8 @@ def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None, *, slot
     The worktree checkout itself is slot-private, but `.git` in a Git worktree
     points back into the shared clone pool. A retry may run as a different
     `omp-N` user, so the pool-side worktree gitdir, refs, reflogs, and object
-    directories must stay writable through the shared slot group.
-
-    The pool's config, index, hooks and info stay root-owned and read-only: root runs
-    git here, and git executes programs its config names (hooks, filters,
-    fsmonitor). The sticky bit on `.git` stops a slot from swapping those files
-    out by rename while it can still create lock files next to them.
+    directories must stay writable through the shared slot group. Everything
+    else in the pool is sealed first; see `_seal_pool`.
     """
     if not _slot_permissions_active(slot_uid):
         return
@@ -810,22 +919,10 @@ def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None, *, slot
         )
         return
     gid = _resolve_slot_gid(slot_group)
-    _grant_tree(git_dir, gid=gid, files_group_writable=True)
-    _grant_group_bits(common_dir, gid=gid, bits=stat.S_IRWXG | stat.S_ISGID | stat.S_ISVTX)
-    sealed = [pools, common_dir.parent]
-    for rel in ("config", "index", "hooks", "info"):
-        sealed += [common_dir / rel, *(common_dir / rel).rglob("*")]
-    for path in sealed:
-        _seal(path, gid=gid)
-    for rel, files_group_writable in (
-        ("objects", False),
-        ("refs", True),
-        ("logs", True),
-        ("worktrees", True),
-    ):
-        _grant_tree(common_dir / rel, gid=gid, files_group_writable=files_group_writable)
-    for rel in ("packed-refs", "HEAD", "FETCH_HEAD", "ORIG_HEAD"):
-        _grant_tree(common_dir / rel, gid=gid, files_group_writable=True)
+    _seal_pool(common_dir.parent)
+    for rel, files_writable in _SHARED_POOL_DIRS:
+        files = stat.S_IRGRP | (stat.S_IWGRP if files_writable else 0)
+        _set_tree_access(common_dir / rel, gid=gid, dirs=_SHARED_DIR_BITS, files=files)
 
 
 def _chown_workspace(ws_root: Path, slot_uid: int | None) -> None:
@@ -975,6 +1072,7 @@ class SandboxManager:
         self.pool.mkdir(parents=True, exist_ok=True)
         self._repo_locks: dict[str, threading.RLock] = {}
         self._repo_locks_guard = threading.Lock()
+        self._seal_pools()
 
     def _profile(self, repo: str) -> RepoProfile:
         if self._profile_resolver is None:
@@ -993,6 +1091,29 @@ class SandboxManager:
     def pool_path(self, repo: str) -> Path:
         return pool_path(self.root, repo)
 
+    def _seal_pools(self) -> None:
+        """Seal every pool. Runs at startup, before any slot can reach a pool the entrypoint left group-writable."""
+        identity = pool_identity(self.pool)
+        if not identity:
+            return
+        _set_access(self.pool, uid=0, gid=identity["group"], add=_SEALED_DIR_BITS, drop=_NO_WRITE)
+        for pool in self.pool.iterdir():
+            _seal_pool(pool)
+
+    def _require_pool_user(self, repo: str, slot_uid: int | None) -> None:
+        """Make sure git in `repo`'s pool will not run as root while a slot can write there.
+
+        Raises `PermissionError` for a pool that lacks the slot group.
+        """
+        if not _slot_permissions_active(slot_uid):
+            return
+        gid = _resolve_slot_gid(self._slot_group)
+        if self.pool.stat().st_gid != gid:
+            _set_access(self.pool, uid=0, gid=gid, add=_SEALED_DIR_BITS, drop=_NO_WRITE)
+        pool = self.pool_path(repo)
+        if pool.exists() and pool.stat().st_gid != gid:
+            raise PermissionError(errno.EPERM, "clone pool does not belong to the slot group", str(pool))
+
     def ensure_clone(
         self,
         *,
@@ -1008,6 +1129,7 @@ class SandboxManager:
         """
         target = self.pool_path(repo)
         if (target / ".git").exists() or (target / "HEAD").exists():
+            _seal_pool(target)
             self._reset_origin_url(target, clone_url)
             if refresh:
                 self.transport.fetch_pool(repo=repo, pool_dir=target)
@@ -1019,11 +1141,21 @@ class SandboxManager:
             default_branch=default_branch,
             target=target,
         )
+        _seal_pool(target)
         return target
 
     @staticmethod
-    def _reset_origin_url(repo_dir: Path, clone_url: str) -> None:
-        """`git remote set-url origin <clone_url>` if origin exists and differs.
+    def _set_pool_config(pool: Path, key: str, value: str) -> subprocess.CompletedProcess[str]:
+        """Set one key in the config `pool`'s worktrees share.
+
+        Only root may write that file, so this edits it by name and opens no repository.
+        """
+        command = ["git", "config", "--file", str(_common_dir(pool) / "config"), key, value]
+        return _safe_run(command, cwd=Path("/"), env=git_env())
+
+    @classmethod
+    def _reset_origin_url(cls, repo_dir: Path, clone_url: str) -> None:
+        """Point origin at `clone_url` if origin exists and differs.
 
         Best-effort: silent no-op on a "no origin" failure (probe `get-url`
         first so we don't spam logs on first-time clones). A timed-out probe
@@ -1040,24 +1172,23 @@ class SandboxManager:
             return
         if probe.stdout.strip() == clone_url:
             return
-        _safe_run(["git", "remote", "set-url", "origin", clone_url], cwd=repo_dir)
+        cls._set_pool_config(repo_dir, "remote.origin.url", clone_url)
 
-    @staticmethod
-    def _configure_pool(pool: Path, *, author_name: str, author_email: str) -> None:
-        """Write the config all of `pool`'s worktrees share. Only root can: slots have no write access to it.
+    @classmethod
+    def _configure_pool(cls, pool: Path, *, author_name: str, author_email: str) -> None:
+        """Write the identity all of `pool`'s worktrees commit with.
 
-        That is also why no branch may record an upstream: `git checkout -b`
-        would fail on the config write.
+        Also keeps branches from recording an upstream: slots cannot write
+        the config, so their `git checkout -b` would fail on it.
         """
         for key, value in (
             ("user.email", author_email),
             ("user.name", author_name),
             ("branch.autoSetupMerge", "false"),
         ):
-            command = ["git", "config", key, value]
-            proc = _safe_run(command, cwd=pool)
+            proc = cls._set_pool_config(pool, key, value)
             if proc.returncode != 0:
-                raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
+                raise GitCommandError(["git", "config", key, value], proc.returncode, proc.stdout, proc.stderr)
 
     # ---- per-issue workspace ----
     def workspace_root(self, repo: str, number: int | str) -> Path:
@@ -1090,6 +1221,7 @@ class SandboxManager:
         with self._repo_lock(repo):
             if pr_head is not None and existing_branch is not None:
                 raise ValueError("ensure_workspace accepts either pr_head or existing_branch, not both")
+            self._require_pool_user(repo, slot_uid)
             pool = self.ensure_clone(repo=repo, clone_url=clone_url, default_branch=default_branch)
             self._configure_pool(pool, author_name=author_name, author_email=author_email)
             ws_root = self.workspace_root(repo, number)
@@ -1119,17 +1251,20 @@ class SandboxManager:
                 )
             )
 
+            if repo_dir.is_symlink():
+                # The slot owns `ws_root`; the checkout is only ever a real directory.
+                repo_dir.unlink()
             repo_exists = (repo_dir / ".git").exists()
             unregistered = ws_root / "repo.unregistered"
             if repo_exists:
-                gitdir = _worktree_gitdir(repo_dir)
+                gitdir = _worktree_gitdir(repo_dir, pool)
                 if gitdir is None:
                     log.warning("worktree metadata lost; rebuilding", extra={"repo": repo, "number": number})
                     shutil.rmtree(unregistered, ignore_errors=True)
                     repo_dir.rename(unregistered)
                     repo_exists = False
                 else:
-                    (gitdir / "locked").write_text(_WORKTREE_LOCK_REASON, encoding="utf-8")
+                    _lock_worktree(gitdir)
             workspace_prepared = False
             on_own_branch = False
             if repo_exists:
@@ -1257,6 +1392,7 @@ class SandboxManager:
     ) -> Workspace:
         """Create or reset the repository's reusable main-branch release worktree."""
         with self._repo_lock(repo):
+            self._require_pool_user(repo, slot_uid)
             pool = self.ensure_clone(
                 repo=repo,
                 clone_url=clone_url,

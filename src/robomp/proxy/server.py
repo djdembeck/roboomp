@@ -32,7 +32,7 @@ from robomp.config import Settings
 from robomp.git_ops import (
     GitCommandError,
     HeadDriftError,
-    git_env,
+    pool_run_kwargs,
     validate_fetch_ref,
 )
 from robomp.git_ops import (
@@ -357,7 +357,7 @@ def _read_remote_urls(pool_dir: Path, *, push: bool = False) -> list[str]:
             text=True,
             check=False,
             timeout=_ORIGIN_READ_TIMEOUT_SECONDS,
-            env=git_env(),
+            **pool_run_kwargs(pool_dir),
         )
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(504, "timeout reading origin url") from exc
