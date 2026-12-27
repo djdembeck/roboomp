@@ -818,12 +818,19 @@ def kickoff(
     issue: IssueInfo,
     workspace: Workspace,
     candidates: list[IssueIndexEntry] | None,
+    repo_notes: str = "",
     profile: RepoProfile | None = None,
 ) -> str:
     """First-triage prompt; `candidates` are the local index's closest text matches to `issue`."""
     return _prompt(
         "kickoff_issue.md",
-        {"repo": repo, "issue": issue, "workspace": workspace, "candidates": _render_candidates(candidates)},
+        {
+            "repo": repo,
+            "issue": issue,
+            "workspace": workspace,
+            "candidates": _render_candidates(candidates),
+            "repo_notes": repo_notes,
+        },
         profile=profile,
         default_branch=_repo_default_branch(repo),
         issue_number=issue.number,
@@ -835,11 +842,41 @@ def kickoff_pr_review(
     repo: RepoInfo,
     pr: PullRequestInfo,
     workspace: Workspace,
+    repo_notes: str = "",
     profile: RepoProfile | None = None,
 ) -> str:
     return _prompt(
         "kickoff_pr_review.md",
-        {"repo": repo, "pr": pr, "workspace": workspace},
+        {"repo": repo, "pr": pr, "workspace": workspace, "repo_notes": repo_notes},
+        profile=profile,
+        default_branch=_repo_default_branch(repo),
+    )
+
+
+def system_append_retro(
+    *,
+    repo: RepoInfo,
+    profile: RepoProfile | None = None,
+) -> str:
+    """System prompt for Stage-2 post-merge regression blame retro synthesis."""
+    return _prompt(
+        "system_append_retro.md",
+        {"repo": repo},
+        profile=profile,
+        default_branch=_repo_default_branch(repo),
+    )
+
+
+def kickoff_retro(
+    *,
+    repo: RepoInfo,
+    dossier: str,
+    profile: RepoProfile | None = None,
+) -> str:
+    """Kickoff prompt carrying a Stage-1 regression blame dossier."""
+    return _prompt(
+        "kickoff_retro.md",
+        {"repo": repo, "dossier": dossier},
         profile=profile,
         default_branch=_repo_default_branch(repo),
     )
@@ -1231,6 +1268,8 @@ def _sample_scope(default_branch: str) -> dict[str, Any]:
         "release_commit_prefix": "chore: release ",
         "bot_login": "sample-bot",
         "candidates": "(no similar issues or PRs in the local index)",
+        "repo_notes": "- **[Note #1 · invariant] Sample invariant** (`src/sample.py`)\n  Rule: keep sample invariant.",
+        "dossier": "# Fix commit `000000000000` on `octo/sample`",
         "comment": {
             "id": 1,
             "author": "maintainer",
@@ -1385,6 +1424,7 @@ __all__ = [
     "kickoff_directive",
     "kickoff_pr_review",
     "kickoff_release",
+    "kickoff_retro",
     "question_autoclose_suffix",
     "render",
     "resume_moved",
@@ -1394,6 +1434,7 @@ __all__ = [
     "system_append",
     "system_append_pr_review",
     "system_append_release",
+    "system_append_retro",
     "unable_to_reproduce_comment",
     "validate_prompts",
 ]

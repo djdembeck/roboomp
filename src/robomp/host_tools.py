@@ -23,7 +23,7 @@ from urllib.parse import unquote
 
 from omp_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
 
-from robomp import persona
+from robomp import blame, notes, persona
 from robomp.artifact_cache import ArtifactCache, _match_required_files
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.config import Settings
@@ -150,6 +150,10 @@ class ToolBindings:
     # tell calls rejected before `execute()` (no audit row yet) from failures
     # `execute()` already audited, then drops the id.
     entered_tool_calls: set[str] = field(default_factory=set)
+    # Repo-note IDs already surfaced during this task (Turn-0 kickoff,
+    # `search_notes`, or pre-push advisory) so the pre-publish advisory never
+    # repeats for the same note.
+    consulted_note_ids: set[int] = field(default_factory=set)
 
     @property
     def issue_key(self) -> str:
@@ -1103,6 +1107,8 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
         _audit(bindings, tool_name, args, error=msg)
         _raise_command(msg)
 
+    _check_unconsulted_notes(bindings, args, tool_name, base)
+
     try:
         result = bindings.git_transport.push_branch(
             repo=bindings.repo.full_name,
@@ -1130,6 +1136,54 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
     _share_git_metadata_with_slots(repo_dir_path, bindings.slot_uid, slot_group=_slot_group(bindings))
     _audit(bindings, tool_name, args, result={"head": result.head, "branch": result.branch})
     return result.head
+
+
+def _check_unconsulted_notes(
+    bindings: ToolBindings,
+    args: Mapping[str, Any],
+    tool_name: str,
+    base: str,
+) -> None:
+    """Surface unconsulted path-matched repository notes once before pushing a branch.
+
+    If active `repo_notes` match files changed in `origin/<base>..HEAD` and
+    have not yet been shown to this issue (via Turn-0 kickoff, `search_notes`,
+    or an earlier advisory), record them as consulted and raise once so the
+    agent verifies invariants and sibling code paths before publishing.
+    """
+    notes_cfg = bindings.repo_profile.notes
+    if not notes_cfg.enabled or not notes_cfg.pre_push_advisory or notes_cfg.max_injected_notes <= 0:
+        return
+    repo_dir = Path(bindings.workspace.repo_dir)
+    touched = blame.changed_files_between(repo_dir, f"origin/{base}", "HEAD")
+    if not touched:
+        return
+    matched = notes.relevant_notes_for_paths(
+        bindings.db,
+        bindings.repo.full_name,
+        touched,
+        limit=notes_cfg.max_injected_notes,
+    )
+    if not matched:
+        return
+    seen = bindings.consulted_note_ids | bindings.db.consulted_note_ids_for_issue(bindings.issue_key)
+    unseen = [note for note in matched if note.id not in seen]
+    if not unseen:
+        return
+    advised_ids = [note.id for note in unseen]
+    bindings.consulted_note_ids.update(advised_ids)
+    bindings.db.increment_note_hits(advised_ids)
+    rendered = notes.render_notes_markdown(unseen)
+    msg = (
+        f"pre-publish repository notes advisory for `{tool_name}`: your diff touches files with "
+        f"{len(unseen)} active repository note(s) not yet consulted on this issue.\n\n"
+        f"{rendered}\n\n"
+        "Verify your diff honors every applicable invariant and sibling code path above. "
+        f"If changes are needed, commit them first; otherwise re-run `{tool_name}` — "
+        "this advisory will not repeat for these notes."
+    )
+    _audit(bindings, tool_name, args, result={"advised_note_ids": advised_ids}, error="pre-publish notes advisory")
+    _raise_command(msg)
 
 
 _NON_FAILURE_JOB_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
@@ -2024,6 +2078,89 @@ def _build_search_commits(bindings: ToolBindings) -> HostTool[Any, Any]:
                 },
             },
             "required": ["query"],
+            "additionalProperties": False,
+        },
+        execute=execute,
+    )
+
+
+# ---------- search_notes ----------
+def _build_search_notes(bindings: ToolBindings) -> HostTool[Any, Any]:
+    """Query durable per-repo notes by path overlap and/or FTS keywords."""
+
+    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+        raw_paths = args.get("paths")
+        if raw_paths is not None and not isinstance(raw_paths, list):
+            msg = "search_notes 'paths' must be an array of strings."
+            _audit(bindings, "search_notes", args, error=msg)
+            _raise_command(msg)
+        paths = [p.strip() for p in (raw_paths or ()) if isinstance(p, str) and p.strip()]
+        raw_query = args.get("query")
+        if raw_query is not None and not isinstance(raw_query, str):
+            msg = "search_notes 'query' must be a string."
+            _audit(bindings, "search_notes", args, error=msg)
+            _raise_command(msg)
+        query = (raw_query or "").strip()
+        if not paths and not query:
+            msg = "search_notes requires at least one of 'paths' or 'query'."
+            _audit(bindings, "search_notes", args, error=msg)
+            _raise_command(msg)
+        limit_raw = args.get("limit")
+        limit = max(1, min(int(limit_raw), 20)) if isinstance(limit_raw, int) and not isinstance(limit_raw, bool) else 8
+
+        if not bindings.repo_profile.notes.enabled:
+            _audit(bindings, "search_notes", args, result={"matches": 0, "note_ids": []})
+            return "Repository notes are disabled for this repo."
+
+        found: list[Any] = []
+        seen: set[int] = set()
+        if paths:
+            for note in notes.relevant_notes_for_paths(bindings.db, bindings.repo.full_name, paths, limit=limit):
+                if note.id not in seen:
+                    seen.add(note.id)
+                    found.append(note)
+        if query and len(found) < limit:
+            terms = [tok for tok in re.findall(r"[A-Za-z0-9_./-]{2,}", query) if tok]
+            for note in bindings.db.search_repo_notes(
+                bindings.repo.full_name, keywords=terms, status="active", limit=limit
+            ):
+                if note.id not in seen:
+                    seen.add(note.id)
+                    found.append(note)
+                    if len(found) >= limit:
+                        break
+
+        note_ids = [note.id for note in found]
+        bindings.consulted_note_ids.update(note_ids)
+        bindings.db.increment_note_hits(note_ids)
+        _audit(bindings, "search_notes", args, result={"matches": len(found), "note_ids": note_ids})
+        if not found:
+            return "No active repository notes match the requested paths/query."
+        return notes.render_notes_markdown(
+            found,
+            header=f"# {len(found)} repository note(s) for `{bindings.repo.full_name}`",
+        )
+
+    return host_tool(
+        name="search_notes",
+        description=_tool_description(bindings, "search_notes"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": _param_description(bindings, "search_notes", "paths"),
+                },
+                "query": {
+                    "type": "string",
+                    "description": _param_description(bindings, "search_notes", "query"),
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": _param_description(bindings, "search_notes", "limit"),
+                },
+            },
             "additionalProperties": False,
         },
         execute=execute,
@@ -2986,6 +3123,7 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         _build_fetch_thread(bindings),
         _build_search_issues(bindings),
         _build_search_commits(bindings),
+        _build_search_notes(bindings),
     )
     return tuple(_track_entry(bindings, tool) for tool in tools)
 

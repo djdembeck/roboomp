@@ -35,6 +35,21 @@ ReleaseState = Literal["awaiting_ci", "fixing", "green", "failed", "superseded"]
 
 EventPool = Literal["housekeeping", "light", "work"]
 
+NoteKind = Literal["invariant", "sibling_checklist", "pitfall", "review_lesson"]
+NoteStatus = Literal["active", "superseded", "stale", "graduated"]
+RetroOriginKind = Literal[
+    "true_regression",
+    "incomplete_prior_fix",
+    "roboomp_followup",
+    "cross_layer_invariant",
+    "mechanism_extension",
+    "never_implemented",
+    "inconclusive",
+    "skipped_low_signal",
+    "failed",
+    "manual",
+]
+
 
 def event_pool(event_type: str, payload: Mapping[str, Any]) -> EventPool:
     """Pool a new event runs in.
@@ -211,6 +226,76 @@ CREATE TABLE IF NOT EXISTS issue_index_sync (
   last_synced TEXT NOT NULL,
   scanned_to  INTEGER,
   resent_to   TEXT
+);
+
+-- Durable per-repo institutional memory extracted from post-merge regression
+-- blame analysis (and operator curation). Indexed by path and FTS5 so future
+-- triage, PR reviews, and pre-push advisories recall only relevant notes.
+CREATE TABLE IF NOT EXISTS repo_notes (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo             TEXT NOT NULL,
+  kind             TEXT NOT NULL,
+  status           TEXT NOT NULL DEFAULT 'active',
+  title            TEXT NOT NULL,
+  body             TEXT NOT NULL,
+  paths_json       TEXT NOT NULL DEFAULT '[]',
+  symbols_json     TEXT NOT NULL DEFAULT '[]',
+  origin_kind      TEXT NOT NULL DEFAULT 'manual',
+  fix_sha          TEXT,
+  culprit_sha      TEXT,
+  related_prs_json TEXT NOT NULL DEFAULT '[]',
+  reinforcements   INTEGER NOT NULL DEFAULT 1,
+  hits             INTEGER NOT NULL DEFAULT 0,
+  superseded_by    INTEGER,
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS repo_notes_repo_status
+  ON repo_notes(repo COLLATE NOCASE, status, updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS repo_notes_fts USING fts5(
+  title, body, paths_json, symbols_json, content='repo_notes', content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS repo_notes_ai AFTER INSERT ON repo_notes BEGIN
+  INSERT INTO repo_notes_fts(rowid, title, body, paths_json, symbols_json)
+    VALUES (new.id, new.title, new.body, new.paths_json, new.symbols_json);
+END;
+CREATE TRIGGER IF NOT EXISTS repo_notes_ad AFTER DELETE ON repo_notes BEGIN
+  INSERT INTO repo_notes_fts(repo_notes_fts, rowid, title, body, paths_json, symbols_json)
+    VALUES ('delete', old.id, old.title, old.body, old.paths_json, old.symbols_json);
+END;
+CREATE TRIGGER IF NOT EXISTS repo_notes_au AFTER UPDATE ON repo_notes BEGIN
+  INSERT INTO repo_notes_fts(repo_notes_fts, rowid, title, body, paths_json, symbols_json)
+    VALUES ('delete', old.id, old.title, old.body, old.paths_json, old.symbols_json);
+  INSERT INTO repo_notes_fts(rowid, title, body, paths_json, symbols_json)
+    VALUES (new.id, new.title, new.body, new.paths_json, new.symbols_json);
+END;
+
+-- Audit trail & deduplication of analyzed fix commits (including negative
+-- verdicts so the scanner never re-analyzes the same commit twice).
+CREATE TABLE IF NOT EXISTS retro_runs (
+  repo             TEXT NOT NULL,
+  fix_sha          TEXT NOT NULL,
+  fix_subject      TEXT NOT NULL,
+  culprit_sha      TEXT,
+  culprit_subject  TEXT,
+  culprit_author   TEXT,
+  trigger_reason   TEXT NOT NULL,
+  origin_kind      TEXT NOT NULL,
+  recorded_note_id INTEGER,
+  summary          TEXT,
+  created_at       TEXT NOT NULL,
+  PRIMARY KEY (repo, fix_sha)
+);
+CREATE INDEX IF NOT EXISTS retro_runs_repo_created
+  ON retro_runs(repo COLLATE NOCASE, created_at DESC);
+
+-- Per-repo default-branch tip watermark for the periodic retro scanner.
+CREATE TABLE IF NOT EXISTS retro_sync (
+  repo         TEXT PRIMARY KEY,
+  last_sha     TEXT NOT NULL,
+  last_scanned TEXT NOT NULL
 );
 """
 
@@ -419,6 +504,46 @@ class ReleaseRow:
     session_dir: str | None
     created_at: str
     updated_at: str
+
+
+@dataclass(slots=True, frozen=True)
+class RepoNoteRow:
+    """One durable institutional-memory note scoped to a repository."""
+
+    id: int
+    repo: str
+    kind: NoteKind
+    status: NoteStatus
+    title: str
+    body: str
+    paths: tuple[str, ...]
+    symbols: tuple[str, ...]
+    origin_kind: str
+    fix_sha: str | None
+    culprit_sha: str | None
+    related_prs: tuple[int, ...]
+    reinforcements: int
+    hits: int
+    superseded_by: int | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(slots=True, frozen=True)
+class RetroRunRow:
+    """Audit row for one fix commit analyzed by the post-merge retro pipeline."""
+
+    repo: str
+    fix_sha: str
+    fix_subject: str
+    culprit_sha: str | None
+    culprit_subject: str | None
+    culprit_author: str | None
+    trigger_reason: str
+    origin_kind: str
+    recorded_note_id: int | None
+    summary: str | None
+    created_at: str
 
 
 @dataclass(slots=True, frozen=True)
@@ -2186,6 +2311,564 @@ class Database:
                 """,
                 (repo, last_synced),
             )
+
+    def get_issue_index_entry(self, repo: str, number: int) -> IssueIndexEntry | None:
+        """Fetch one indexed issue/PR by `(repo, number)`."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM issue_index WHERE repo = ? COLLATE NOCASE AND number = ?",
+                (repo, number),
+            ).fetchone()
+        return _index_entry_from_row(row) if row is not None else None
+
+    def recent_unmerged_prs_by_author(
+        self,
+        repo: str,
+        *,
+        author: str,
+        since: str,
+        limit: int = 30,
+    ) -> list[IssueIndexEntry]:
+        """Closed-without-merge PRs by `author` updated at or after `since`."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM issue_index
+                WHERE repo = ? COLLATE NOCASE
+                  AND is_pr = 1
+                  AND lower(author) = lower(?)
+                  AND state = 'closed'
+                  AND (merged_at = '' OR merged_at IS NULL)
+                  AND updated_at >= ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (repo, author, since, limit),
+            ).fetchall()
+        return [_index_entry_from_row(row) for row in rows]
+
+    def human_comments_for_issue(self, issue_key: str, *, bot_login: str, limit: int = 6) -> list[tuple[str, str]]:
+        """Recent non-bot comment/review `(author, body)` pairs recorded in webhook `events`."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT event_type, payload_json FROM events
+                WHERE issue_key = ? COLLATE NOCASE
+                  AND event_type IN ('issue_comment', 'pull_request_review_comment', 'pull_request_review')
+                ORDER BY received_at DESC
+                LIMIT ?
+                """,
+                (issue_key, limit * 2),
+            ).fetchall()
+        out: list[tuple[str, str]] = []
+        bot_lower = bot_login.strip().lower()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except ValueError:
+                continue
+            obj = payload.get("comment") or payload.get("review") or {}
+            if not isinstance(obj, Mapping):
+                continue
+            user = str((obj.get("user") or {}).get("login") or "").strip()
+            body = str(obj.get("body") or "").strip()
+            if not body or user.lower() == bot_lower or user.lower().endswith("[bot]"):
+                continue
+            out.append((user or "unknown", body))
+            if len(out) >= limit:
+                break
+        return out
+
+    # ---- repo notes & retro pipeline ----
+
+    def create_repo_note(
+        self,
+        *,
+        repo: str,
+        kind: NoteKind,
+        title: str,
+        body: str,
+        paths: Iterable[str] = (),
+        symbols: Iterable[str] = (),
+        origin_kind: str = "manual",
+        fix_sha: str | None = None,
+        culprit_sha: str | None = None,
+        related_prs: Iterable[int] = (),
+        status: NoteStatus = "active",
+    ) -> RepoNoteRow:
+        """Insert a new institutional-memory note and return the stored row."""
+        now = _utcnow()
+        norm_paths = _normalize_note_paths(paths)
+        norm_symbols = _normalize_note_symbols(symbols)
+        norm_prs = tuple(dict.fromkeys(int(n) for n in related_prs if isinstance(n, int) and n > 0))
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO repo_notes
+                  (repo, kind, status, title, body, paths_json, symbols_json,
+                   origin_kind, fix_sha, culprit_sha, related_prs_json,
+                   reinforcements, hits, superseded_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?)
+                """,
+                (
+                    repo,
+                    kind,
+                    status,
+                    title.strip(),
+                    body.strip(),
+                    json.dumps(list(norm_paths), separators=(",", ":")),
+                    json.dumps(list(norm_symbols), separators=(",", ":")),
+                    origin_kind,
+                    fix_sha,
+                    culprit_sha,
+                    json.dumps(list(norm_prs), separators=(",", ":")),
+                    now,
+                    now,
+                ),
+            )
+            note_id = int(cur.lastrowid or 0)
+            row = self._conn.execute("SELECT * FROM repo_notes WHERE id = ?", (note_id,)).fetchone()
+        assert row is not None
+        return _repo_note_from_row(row)
+
+    def get_repo_note(self, note_id: int) -> RepoNoteRow | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM repo_notes WHERE id = ?", (note_id,)).fetchone()
+        return _repo_note_from_row(row) if row is not None else None
+
+    def update_repo_note(
+        self,
+        note_id: int,
+        *,
+        kind: NoteKind | None = None,
+        status: NoteStatus | None = None,
+        title: str | None = None,
+        body: str | None = None,
+        paths: Iterable[str] | None = None,
+        symbols: Iterable[str] | None = None,
+        fix_sha: str | None = None,
+        culprit_sha: str | None = None,
+        add_related_prs: Iterable[int] = (),
+        increment_reinforcements: bool = False,
+        superseded_by: int | None = None,
+    ) -> RepoNoteRow | None:
+        """Update selected fields on an existing note, optionally merging paths/symbols/PRs."""
+        with self._txn():
+            row = self._conn.execute("SELECT * FROM repo_notes WHERE id = ?", (note_id,)).fetchone()
+            if row is None:
+                return None
+            existing = _repo_note_from_row(row)
+            new_kind = kind or existing.kind
+            new_status = status or existing.status
+            new_title = title.strip() if title is not None else existing.title
+            new_body = body.strip() if body is not None else existing.body
+            new_paths = _normalize_note_paths(paths) if paths is not None else existing.paths
+            new_symbols = _normalize_note_symbols(symbols) if symbols is not None else existing.symbols
+            new_prs = tuple(
+                dict.fromkeys(
+                    [*existing.related_prs, *(int(n) for n in add_related_prs if isinstance(n, int) and n > 0)]
+                )
+            )
+            new_reinforcements = existing.reinforcements + (1 if increment_reinforcements else 0)
+            new_superseded_by = superseded_by if superseded_by is not None else existing.superseded_by
+            now = _utcnow()
+            self._conn.execute(
+                """
+                UPDATE repo_notes
+                SET kind = ?, status = ?, title = ?, body = ?, paths_json = ?, symbols_json = ?,
+                    fix_sha = ?, culprit_sha = ?, related_prs_json = ?,
+                    reinforcements = ?, superseded_by = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_kind,
+                    new_status,
+                    new_title,
+                    new_body,
+                    json.dumps(list(new_paths), separators=(",", ":")),
+                    json.dumps(list(new_symbols), separators=(",", ":")),
+                    fix_sha if fix_sha is not None else existing.fix_sha,
+                    culprit_sha if culprit_sha is not None else existing.culprit_sha,
+                    json.dumps(list(new_prs), separators=(",", ":")),
+                    new_reinforcements,
+                    new_superseded_by,
+                    now,
+                    note_id,
+                ),
+            )
+            updated = self._conn.execute("SELECT * FROM repo_notes WHERE id = ?", (note_id,)).fetchone()
+        return _repo_note_from_row(updated) if updated is not None else None
+
+    def set_repo_note_status(self, note_id: int, status: NoteStatus, *, superseded_by: int | None = None) -> bool:
+        now = _utcnow()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE repo_notes SET status = ?, superseded_by = COALESCE(?, superseded_by), updated_at = ? WHERE id = ?",
+                (status, superseded_by, now, note_id),
+            )
+            return cur.rowcount > 0
+
+    def list_repo_notes(
+        self,
+        repo: str | None = None,
+        *,
+        status: NoteStatus | Literal["all"] = "active",
+        limit: int = 100,
+    ) -> list[RepoNoteRow]:
+        conds: list[str] = []
+        params: list[Any] = []
+        if repo is not None:
+            conds.append("repo = ? COLLATE NOCASE")
+            params.append(repo)
+        if status != "all":
+            conds.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(conds)}" if conds else ""
+        sql = f"SELECT * FROM repo_notes {where} ORDER BY reinforcements DESC, updated_at DESC, id DESC LIMIT ?"
+        with self._lock:
+            rows = self._conn.execute(sql, (*params, limit)).fetchall()
+        return [_repo_note_from_row(row) for row in rows]
+
+    def notes_for_paths(
+        self,
+        repo: str,
+        paths: Iterable[str],
+        *,
+        status: NoteStatus = "active",
+        limit: int = 10,
+    ) -> list[RepoNoteRow]:
+        """Return notes in `repo` whose declared paths overlap `paths`, most specific first."""
+        queries = _normalize_note_paths(paths)
+        if not queries or limit <= 0:
+            return []
+        candidates = self.list_repo_notes(repo, status=status, limit=500)
+        scored: list[tuple[float, int, str, int, RepoNoteRow]] = []
+        for note in candidates:
+            score = _path_match_score(note.paths, queries)
+            if score > 0.0:
+                scored.append((score, note.reinforcements, note.updated_at, note.id, note))
+        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+        return [item[4] for item in scored[:limit]]
+
+    def search_repo_notes_scored(
+        self,
+        repo: str,
+        *,
+        keywords: Iterable[str] = (),
+        status: NoteStatus = "active",
+        limit: int = 10,
+    ) -> list[tuple[RepoNoteRow, float]]:
+        """Query `repo_notes_fts` and return `(row, bm25_score)` pairs (more negative = better)."""
+        terms = [t.strip() for t in keywords if t and t.strip()]
+        if not terms or limit <= 0:
+            return []
+        match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+        sql = (
+            "SELECT n.*, bm25(repo_notes_fts, 3.0, 1.0, 2.5, 2.5) AS rank "
+            "FROM repo_notes_fts f JOIN repo_notes n ON n.id = f.rowid "
+            "WHERE repo_notes_fts MATCH ? AND n.repo = ? COLLATE NOCASE AND n.status = ? "
+            "ORDER BY rank ASC, n.reinforcements DESC, n.updated_at DESC LIMIT ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, (match, repo, status, limit)).fetchall()
+        return [(_repo_note_from_row(row), float(row["rank"])) for row in rows]
+
+    def search_repo_notes(
+        self,
+        repo: str,
+        *,
+        keywords: Iterable[str] = (),
+        status: NoteStatus = "active",
+        limit: int = 10,
+    ) -> list[RepoNoteRow]:
+        return [
+            row for row, _score in self.search_repo_notes_scored(repo, keywords=keywords, status=status, limit=limit)
+        ]
+
+    def increment_note_hits(self, note_ids: Iterable[int]) -> None:
+        ids = [int(i) for i in dict.fromkeys(note_ids) if isinstance(i, int) and i > 0]
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            self._conn.execute(f"UPDATE repo_notes SET hits = hits + 1 WHERE id IN ({placeholders})", ids)
+
+    def enforce_note_caps(
+        self,
+        repo: str,
+        *,
+        max_per_file: int,
+        max_per_dir: int,
+    ) -> list[int]:
+        """Supersede lowest-value active notes exceeding per-file or per-directory caps.
+
+        Returns the list of note IDs marked `superseded`.
+        """
+        archived: list[int] = []
+        now = _utcnow()
+        with self._txn():
+            rows = self._conn.execute(
+                """
+                SELECT * FROM repo_notes
+                WHERE repo = ? COLLATE NOCASE AND status = 'active'
+                ORDER BY reinforcements DESC, hits DESC, updated_at DESC, id DESC
+                """,
+                (repo,),
+            ).fetchall()
+            notes = [_repo_note_from_row(r) for r in rows]
+            file_counts: dict[str, int] = {}
+            dir_counts: dict[str, int] = {}
+            for note in notes:
+                if not note.paths:
+                    continue
+                files = [p for p in note.paths if not p.endswith("/")]
+                dirs = list(dict.fromkeys(_note_dir_bucket(p) for p in note.paths))
+                over_file = any(file_counts.get(f, 0) >= max_per_file for f in files)
+                over_dir = any(dir_counts.get(d, 0) >= max_per_dir for d in dirs)
+                if over_file or over_dir:
+                    self._conn.execute(
+                        "UPDATE repo_notes SET status = 'superseded', updated_at = ? WHERE id = ?",
+                        (now, note.id),
+                    )
+                    archived.append(note.id)
+                    continue
+                for f in files:
+                    file_counts[f] = file_counts.get(f, 0) + 1
+                for d in dirs:
+                    dir_counts[d] = dir_counts.get(d, 0) + 1
+        return archived
+
+    def record_retro_run(
+        self,
+        *,
+        repo: str,
+        fix_sha: str,
+        fix_subject: str,
+        culprit_sha: str | None,
+        culprit_subject: str | None,
+        culprit_author: str | None,
+        trigger_reason: str,
+        origin_kind: str,
+        recorded_note_id: int | None = None,
+        summary: str | None = None,
+    ) -> None:
+        now = _utcnow()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO retro_runs
+                  (repo, fix_sha, fix_subject, culprit_sha, culprit_subject, culprit_author,
+                   trigger_reason, origin_kind, recorded_note_id, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repo, fix_sha) DO UPDATE SET
+                  fix_subject = excluded.fix_subject,
+                  culprit_sha = excluded.culprit_sha,
+                  culprit_subject = excluded.culprit_subject,
+                  culprit_author = excluded.culprit_author,
+                  trigger_reason = excluded.trigger_reason,
+                  origin_kind = excluded.origin_kind,
+                  recorded_note_id = excluded.recorded_note_id,
+                  summary = excluded.summary,
+                  created_at = excluded.created_at
+                """,
+                (
+                    repo,
+                    fix_sha,
+                    fix_subject,
+                    culprit_sha,
+                    culprit_subject,
+                    culprit_author,
+                    trigger_reason,
+                    origin_kind,
+                    recorded_note_id,
+                    summary,
+                    now,
+                ),
+            )
+
+    def has_retro_run(self, repo: str, fix_sha: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM retro_runs WHERE repo = ? COLLATE NOCASE AND fix_sha = ? LIMIT 1",
+                (repo, fix_sha),
+            ).fetchone()
+        return row is not None
+
+    def list_retro_runs(self, repo: str | None = None, *, limit: int = 50) -> list[RetroRunRow]:
+        with self._lock:
+            if repo is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM retro_runs WHERE repo = ? COLLATE NOCASE ORDER BY created_at DESC LIMIT ?",
+                    (repo, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM retro_runs ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [_retro_run_from_row(row) for row in rows]
+
+    def retro_watermark(self, repo: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_sha FROM retro_sync WHERE repo = ? COLLATE NOCASE",
+                (repo,),
+            ).fetchone()
+        return str(row["last_sha"]) if row is not None else None
+
+    def set_retro_watermark(self, repo: str, last_sha: str) -> None:
+        now = _utcnow()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO retro_sync (repo, last_sha, last_scanned) VALUES (?, ?, ?)
+                ON CONFLICT(repo) DO UPDATE SET last_sha = excluded.last_sha, last_scanned = excluded.last_scanned
+                """,
+                (repo, last_sha, now),
+            )
+
+    def consulted_note_ids_for_issue(self, issue_key: str) -> set[int]:
+        """Return note IDs already surfaced to the agent on `issue_key` via `search_notes` or pre-push advisory."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT result_json FROM tool_calls
+                WHERE issue_key = ? COLLATE NOCASE
+                  AND tool IN ('search_notes', 'gh_push_branch', 'gh_open_pr')
+                  AND result_json IS NOT NULL
+                """,
+                (issue_key,),
+            ).fetchall()
+        ids: set[int] = set()
+        for row in rows:
+            try:
+                data = json.loads(row["result_json"])
+            except ValueError:
+                continue
+            if not isinstance(data, Mapping):
+                continue
+            for key in ("note_ids", "advised_note_ids"):
+                raw = data.get(key)
+                if isinstance(raw, list):
+                    for item in raw:
+                        if isinstance(item, int) and item > 0:
+                            ids.add(item)
+        return ids
+
+
+def _normalize_note_path(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    while "//" in cleaned:
+        cleaned = cleaned.replace("//", "/")
+    return cleaned
+
+
+def _normalize_note_paths(paths: Iterable[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        norm = _normalize_note_path(str(raw))
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def _normalize_note_symbols(symbols: Iterable[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols:
+        norm = str(raw).strip()
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def _note_dir_bucket(path: str) -> str:
+    stripped = path.rstrip("/")
+    if "/" not in stripped:
+        return "."
+    return stripped if path.endswith("/") else stripped.rsplit("/", 1)[0]
+
+
+def _path_match_score(note_paths: tuple[str, ...], query_paths: tuple[str, ...]) -> float:
+    """Return >0 specificity score when `note_paths` overlap `query_paths`, else 0.0."""
+    best = 0.0
+    matched = 0
+    for np in note_paths:
+        np_is_dir = np.endswith("/")
+        np_clean = np.rstrip("/")
+        for qp in query_paths:
+            qp_is_dir = qp.endswith("/")
+            qp_clean = qp.rstrip("/")
+            score = 0.0
+            if np_clean == qp_clean:
+                score = 3.0 + min(len(np_clean), 500) / 1000.0
+            elif np_is_dir and qp_clean.startswith(np_clean + "/"):
+                score = 2.0 + min(len(np_clean), 500) / 1000.0
+            elif not np_is_dir and qp_clean.startswith(np_clean + "/"):
+                score = 2.0 + min(len(np_clean), 500) / 1000.0
+            elif qp_is_dir and np_clean.startswith(qp_clean + "/"):
+                score = 1.5 + min(len(qp_clean), 500) / 1000.0
+            if score > 0.0:
+                matched += 1
+                if score > best:
+                    best = score
+    return best + (0.05 * min(matched - 1, 5) if matched > 1 else 0.0)
+
+
+def _repo_note_from_row(row: sqlite3.Row) -> RepoNoteRow:
+    try:
+        paths = tuple(str(x) for x in json.loads(row["paths_json"]))
+    except (ValueError, TypeError):
+        paths = ()
+    try:
+        symbols = tuple(str(x) for x in json.loads(row["symbols_json"]))
+    except (ValueError, TypeError):
+        symbols = ()
+    try:
+        related_prs = tuple(int(x) for x in json.loads(row["related_prs_json"]))
+    except (ValueError, TypeError):
+        related_prs = ()
+    return RepoNoteRow(
+        id=int(row["id"]),
+        repo=str(row["repo"]),
+        kind=row["kind"],
+        status=row["status"],
+        title=str(row["title"]),
+        body=str(row["body"]),
+        paths=paths,
+        symbols=symbols,
+        origin_kind=str(row["origin_kind"]),
+        fix_sha=str(row["fix_sha"]) if row["fix_sha"] else None,
+        culprit_sha=str(row["culprit_sha"]) if row["culprit_sha"] else None,
+        related_prs=related_prs,
+        reinforcements=int(row["reinforcements"]),
+        hits=int(row["hits"]),
+        superseded_by=int(row["superseded_by"]) if row["superseded_by"] is not None else None,
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def _retro_run_from_row(row: sqlite3.Row) -> RetroRunRow:
+    return RetroRunRow(
+        repo=str(row["repo"]),
+        fix_sha=str(row["fix_sha"]),
+        fix_subject=str(row["fix_subject"]),
+        culprit_sha=str(row["culprit_sha"]) if row["culprit_sha"] else None,
+        culprit_subject=str(row["culprit_subject"]) if row["culprit_subject"] else None,
+        culprit_author=str(row["culprit_author"]) if row["culprit_author"] else None,
+        trigger_reason=str(row["trigger_reason"]),
+        origin_kind=str(row["origin_kind"]),
+        recorded_note_id=int(row["recorded_note_id"]) if row["recorded_note_id"] is not None else None,
+        summary=str(row["summary"]) if row["summary"] is not None else None,
+        created_at=str(row["created_at"]),
+    )
 
 
 def _index_entry_from_row(row: sqlite3.Row) -> IssueIndexEntry:

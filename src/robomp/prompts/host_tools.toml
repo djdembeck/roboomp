@@ -122,6 +122,14 @@ mode = "`message` (default) searches commit messages; `patch` pickaxe-searches d
 paths = "Optional path filters (files or directories) to narrow the walk."
 limit = "Max commits, 1-30. Default 10."
 
+[search_notes]
+description = "Query durable repository notes (invariants, sibling-path checklists, pitfalls, and review lessons learned from past regressions). Pass the repo-relative `paths` you are editing or reviewing and/or a keyword `query`."
+
+[search_notes.parameters]
+paths = "Optional list of repo-relative file paths or directory prefixes (trailing `/`) to match."
+query = "Optional FTS keyword query (symbols, subsystem terms, error names)."
+limit = "Max notes to return, 1-20. Default 8."
+
 [set_issue_labels]
 description = "Append labels to the originating issue/PR. NEVER removes existing labels."
 

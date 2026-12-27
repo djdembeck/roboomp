@@ -150,6 +150,17 @@ _SEEDED_PHASES = [
 ]
 
 
+def _stub_db(issue_row: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        set_event_model=lambda _did, _model: None,
+        get_issue=lambda _key: issue_row,
+        consulted_note_ids_for_issue=lambda _key: set(),
+        notes_for_paths=lambda _repo, _paths, **_kw: [],
+        search_repo_notes_scored=lambda _repo, **_kw: [],
+        increment_note_hits=lambda _ids: None,
+    )
+
+
 def _make_inputs(
     tmp_path: Path, settings: Settings, *, session_has_jsonl: bool, slot_uid: int | None = None
 ) -> tuple[worker.TaskInputs, SimpleNamespace]:
@@ -169,10 +180,10 @@ def _make_inputs(
         branch="robomp/issue-1",
         profile=None,
     )
-    repo = SimpleNamespace(full_name="acme/widgets", owner="acme", name="widgets")
-    issue = SimpleNamespace(repo="acme/widgets", number=1, title="bug")
+    repo = SimpleNamespace(full_name="acme/widgets", owner="acme", name="widgets", default_branch="main")
+    issue = SimpleNamespace(repo="acme/widgets", number=1, title="bug", body="")
 
-    db = SimpleNamespace(set_event_model=lambda _did, _model: None, get_issue=lambda _key: None)
+    db = _stub_db(None)
     github = SimpleNamespace()
 
     inputs = worker.TaskInputs(
@@ -260,7 +271,7 @@ def _triage_run(
     """Inputs of a triage-slot run, its issue row, and a log of native build requests."""
     inputs, _bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
     issue_row = SimpleNamespace(classification=verdict)
-    inputs.db = SimpleNamespace(set_event_model=lambda _did, _model: None, get_issue=lambda _key: issue_row)  # type: ignore[assignment]
+    inputs.db = _stub_db(issue_row)  # type: ignore[assignment]
     inputs.light = True
     settings.toolchains_root = tmp_path / "toolchains"
     builds: list[str] = []

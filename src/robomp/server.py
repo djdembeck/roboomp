@@ -23,6 +23,7 @@ from robomp.db import (
     INACTIVE_EVENT_STATES,
     Database,
     ReleaseRow,
+    RepoNoteRow,
     get_database,
     iso_seconds_ago,
 )
@@ -31,6 +32,7 @@ from robomp.github_client import GitHubClient, ReactionSubject
 from robomp.issue_index import IssueIndexSync
 from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
 from robomp.queue import WorkerPool
+from robomp.retro import RetroScheduler, RetroService
 from robomp.sandbox import GitTransport, LocalGitTransport, SandboxManager
 from robomp.tasks import pickup_reaction_target
 
@@ -58,6 +60,28 @@ class _PoolFactory(Protocol):
         sandbox: SandboxManager,
         git_transport: GitTransport,
     ) -> _AppPool: ...
+
+
+def _note_payload(row: RepoNoteRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "repo": row.repo,
+        "kind": row.kind,
+        "status": row.status,
+        "title": row.title,
+        "body": row.body,
+        "paths": list(row.paths),
+        "symbols": list(row.symbols),
+        "origin_kind": row.origin_kind,
+        "fix_sha": row.fix_sha,
+        "culprit_sha": row.culprit_sha,
+        "related_prs": list(row.related_prs),
+        "reinforcements": row.reinforcements,
+        "hits": row.hits,
+        "superseded_by": row.superseded_by,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
 
 
 def _release_payload(row: ReleaseRow) -> dict[str, Any]:
@@ -174,6 +198,10 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
         slot_group=settings.slot_group,
     )
     pool = pool_factory(settings, db, github, sandbox, git_transport)
+    retro = RetroService(settings=settings, db=db, github=github, sandbox=sandbox)
+    if hasattr(pool, "retro"):
+        pool.retro = retro
+    retro_scheduler = RetroScheduler(settings=settings, service=retro)
     autoclose = AutocloseScheduler(settings=settings, db=db, github=github)
 
     async def catch_up(repo: str) -> None:
@@ -192,6 +220,8 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
         "console": console.Console(settings),
         "autoclose": autoclose,
         "issue_index_sync": index_sync,
+        "retro": retro,
+        "retro_scheduler": retro_scheduler,
     }
 
 
@@ -210,9 +240,12 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         await autoclose.start()
         index_sync: IssueIndexSync = app.state.bag["issue_index_sync"]
         await index_sync.start()
+        retro_scheduler: RetroScheduler = app.state.bag["retro_scheduler"]
+        await retro_scheduler.start()
         try:
             yield
         finally:
+            await retro_scheduler.stop()
             await index_sync.stop()
             await autoclose.stop()
             await pool.stop(
@@ -447,6 +480,18 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
         capped = max(1, min(int(limit), 500))
         rows = request.app.state.bag["db"].list_releases(limit=capped)
         return {"releases": [_release_payload(row) for row in rows]}
+
+    @app.get("/notes", dependencies=[Depends(console.require_console)])
+    async def notes_endpoint(
+        request: Request,
+        repo: str | None = None,
+        status: str = "active",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        capped = max(1, min(int(limit), 500))
+        effective_status: Any = status if status in ("active", "superseded", "stale", "graduated", "all") else "active"
+        rows = request.app.state.bag["db"].list_repo_notes(repo, status=effective_status, limit=capped)
+        return {"notes": [_note_payload(row) for row in rows]}
 
     app.include_router(console.session_router)
     app.include_router(console.router)

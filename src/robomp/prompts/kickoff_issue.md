@@ -15,6 +15,14 @@ Working branch: `{{workspace.branch}}` — checked out at cwd.
 Closest matches in the local issue index (text similarity; expect false hits):
 
 {{candidates}}
+{{#if repo_notes}}
+
+---
+
+Repository notes from prior fixes & regressions that may apply here (verify against current code; call `search_notes` for other paths you touch):
+
+{{repo_notes}}
+{{/if}}
 
 ---
 

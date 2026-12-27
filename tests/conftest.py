@@ -99,6 +99,7 @@ def _baseline_env(tmp_path: Path) -> dict[str, str]:
         # spin connect-retries against the .invalid proxy URL inside server
         # tests. Tests that want it construct IssueIndexSync directly.
         "ROBOMP_ISSUE_INDEX_SYNC_SECONDS": "0",
+        "ROBOMP_RETRO_SCAN_SECONDS": "0",
     }
 
 

@@ -1810,4 +1810,162 @@ async def api_setup_accept_invitation(request: Request, body: InvitationBody) ->
     return {"accepted": accepted}
 
 
+_VALID_NOTE_KINDS = frozenset({"invariant", "sibling_checklist", "pitfall", "review_lesson"})
+_VALID_NOTE_STATUSES = frozenset({"active", "superseded", "stale", "graduated"})
+
+
+def _serialize_note(row: Any) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "repo": row.repo,
+        "kind": row.kind,
+        "status": row.status,
+        "title": row.title,
+        "body": row.body,
+        "paths": list(row.paths),
+        "symbols": list(row.symbols),
+        "origin_kind": row.origin_kind,
+        "fix_sha": row.fix_sha,
+        "culprit_sha": row.culprit_sha,
+        "related_prs": list(row.related_prs),
+        "reinforcements": row.reinforcements,
+        "hits": row.hits,
+        "superseded_by": row.superseded_by,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+def _serialize_retro_run(row: Any) -> dict[str, Any]:
+    return {
+        "repo": row.repo,
+        "fix_sha": row.fix_sha,
+        "fix_subject": row.fix_subject,
+        "culprit_sha": row.culprit_sha,
+        "culprit_subject": row.culprit_subject,
+        "culprit_author": row.culprit_author,
+        "trigger_reason": row.trigger_reason,
+        "origin_kind": row.origin_kind,
+        "recorded_note_id": row.recorded_note_id,
+        "summary": row.summary,
+        "created_at": row.created_at,
+    }
+
+
+class CreateNoteBody(BaseModel):
+    repo: str
+    kind: str = "invariant"
+    title: str
+    body: str
+    paths: list[str] = []
+    symbols: list[str] = []
+
+
+class UpdateNoteBody(BaseModel):
+    kind: str | None = None
+    status: str | None = None
+    title: str | None = None
+    body: str | None = None
+    paths: list[str] | None = None
+    symbols: list[str] | None = None
+
+
+@router.get("/notes")
+async def api_notes_list(
+    request: Request,
+    repo: str | None = Query(None),
+    status: str = Query("active"),
+    path: str | None = Query(None),
+    q: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+) -> dict[str, Any]:
+    """List or search institutional-memory notes."""
+    db: Database = _bag(request)["db"]
+    if status != "all" and status not in _VALID_NOTE_STATUSES:
+        raise HTTPException(400, f"invalid status {status!r}")
+    if path and repo:
+        effective = "active" if status == "all" else status
+        rows = await asyncio.to_thread(db.notes_for_paths, repo, [path], status=effective, limit=limit)
+    elif q and repo:
+        terms = [tok for tok in re.findall(r"[A-Za-z0-9_./-]{2,}", q) if tok]
+        effective = "active" if status == "all" else status
+        rows = await asyncio.to_thread(db.search_repo_notes, repo, keywords=terms, status=effective, limit=limit)
+    else:
+        rows = await asyncio.to_thread(db.list_repo_notes, repo, status=status, limit=limit)  # type: ignore[arg-type]
+    return {"notes": [_serialize_note(row) for row in rows]}
+
+
+@router.get("/notes/runs")
+async def api_notes_runs(
+    request: Request,
+    repo: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+) -> dict[str, Any]:
+    """Inspect recent post-merge regression blame retro runs (including negative verdicts)."""
+    db: Database = _bag(request)["db"]
+    rows = await asyncio.to_thread(db.list_retro_runs, repo, limit=limit)
+    return {"runs": [_serialize_retro_run(row) for row in rows]}
+
+
+@router.get("/notes/{note_id}")
+async def api_notes_get(request: Request, note_id: int) -> dict[str, Any]:
+    db: Database = _bag(request)["db"]
+    row = await asyncio.to_thread(db.get_repo_note, note_id)
+    if row is None:
+        raise HTTPException(404, f"note {note_id} not found")
+    return {"note": _serialize_note(row)}
+
+
+@router.post("/notes", status_code=201)
+async def api_notes_create(request: Request, body: CreateNoteBody) -> dict[str, Any]:
+    if body.kind not in _VALID_NOTE_KINDS:
+        raise HTTPException(400, f"invalid kind {body.kind!r}")
+    if not body.title.strip() or not body.body.strip():
+        raise HTTPException(400, "title and body must be non-empty")
+    db: Database = _bag(request)["db"]
+    row = await asyncio.to_thread(
+        db.create_repo_note,
+        repo=body.repo.strip(),
+        kind=body.kind,  # type: ignore[arg-type]
+        title=body.title,
+        body=body.body,
+        paths=body.paths,
+        symbols=body.symbols,
+        origin_kind="manual",
+    )
+    return {"note": _serialize_note(row)}
+
+
+@router.patch("/notes/{note_id}")
+async def api_notes_update(request: Request, note_id: int, body: UpdateNoteBody) -> dict[str, Any]:
+    if body.kind is not None and body.kind not in _VALID_NOTE_KINDS:
+        raise HTTPException(400, f"invalid kind {body.kind!r}")
+    if body.status is not None and body.status not in _VALID_NOTE_STATUSES:
+        raise HTTPException(400, f"invalid status {body.status!r}")
+    db: Database = _bag(request)["db"]
+    row = await asyncio.to_thread(
+        db.update_repo_note,
+        note_id,
+        kind=body.kind,  # type: ignore[arg-type]
+        status=body.status,  # type: ignore[arg-type]
+        title=body.title,
+        body=body.body,
+        paths=body.paths,
+        symbols=body.symbols,
+    )
+    if row is None:
+        raise HTTPException(404, f"note {note_id} not found")
+    return {"note": _serialize_note(row)}
+
+
+@router.delete("/notes/{note_id}")
+async def api_notes_archive(request: Request, note_id: int) -> dict[str, Any]:
+    """Mark a note stale (soft archive; preserves audit references)."""
+    db: Database = _bag(request)["db"]
+    updated = await asyncio.to_thread(db.set_repo_note_status, note_id, "stale")
+    if not updated:
+        raise HTTPException(404, f"note {note_id} not found")
+    return {"id": note_id, "status": "stale"}
+
+
 __all__ = ["Console", "error_summary", "require_console", "router", "run_kind", "session_router"]

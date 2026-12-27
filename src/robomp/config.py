@@ -330,6 +330,10 @@ class Settings(BaseSettings):
     # `gh_search_issues` then falls back to the remote search API until the
     # repo has a sync watermark.
     issue_index_sync_seconds: float = Field(900.0, alias="ROBOMP_ISSUE_INDEX_SYNC_SECONDS")
+    # Post-merge regression blame retro scanner. Walks new default-branch fix
+    # commits since the last watermark so direct maintainer fixes and follow-ups
+    # produce durable repo notes alongside merged PRs. <= 0 disables the loop.
+    retro_scan_seconds: float = Field(900.0, alias="ROBOMP_RETRO_SCAN_SECONDS")
 
     # Build-output caches declared per repo via `[[artifact_caches]]` in
     # `robomp.toml`. Entries live under `<root>/<cache name>/<repo>/<key>`,

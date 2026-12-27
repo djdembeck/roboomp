@@ -118,6 +118,9 @@ _GLOBAL_SECTION_FIELDS: dict[str, dict[str, str]] = {
     "issue_index": {
         "sync_seconds": "issue_index_sync_seconds",
     },
+    "retro": {
+        "scan_seconds": "retro_scan_seconds",
+    },
     "sandbox": {
         "group": "slot_group",
         "uid_base": "slot_uid_base",
@@ -583,6 +586,23 @@ class ReleaseConfig(_Frozen):
     models: tuple[str, ...] = ()
 
 
+class NotesConfig(_Frozen):
+    """`[notes]`: post-merge regression blame analysis and per-repo institutional memory."""
+
+    enabled: bool = True
+    retro_enabled: bool = True
+    max_commits_per_scan: int = Field(10, ge=1, le=200)
+    max_notes_per_file: int = Field(4, ge=1, le=20)
+    max_notes_per_dir: int = Field(10, ge=1, le=50)
+    max_injected_notes: int = Field(5, ge=0, le=15)
+    pre_push_advisory: bool = True
+    models: tuple[str, ...] = ()
+    thinking: AgentThinking | None = None
+    task_timeout_seconds: float = Field(180.0, gt=0)
+    refactor_file_threshold: int = Field(40, ge=5)
+    recent_days_threshold: int = Field(30, ge=1)
+
+
 class PromptsConfig(_Frozen):
     """`[prompts]` table: template override dir plus named prompt fragments."""
 
@@ -641,6 +661,7 @@ class RepoProfile(_Frozen):
     pr_review: PrReviewConfig = Field(default_factory=PrReviewConfig)
     pr_template: PrTemplateConfig = Field(default_factory=PrTemplateConfig)
     release: ReleaseConfig = Field(default_factory=ReleaseConfig)
+    notes: NotesConfig = Field(default_factory=NotesConfig)
     media: MediaConfig = Field(default_factory=MediaConfig)
 
     @model_validator(mode="after")
@@ -691,6 +712,7 @@ class PolicyOverrides(_Frozen):
     pr_review: PrReviewConfig | None = None
     pr_template: PrTemplateConfig | None = None
     release: ReleaseConfig | None = None
+    notes: NotesConfig | None = None
     media: MediaConfig | None = None
     toolchains: ToolchainConfig | None = None
     agent: AgentOverrides | None = None
@@ -804,6 +826,7 @@ class FileConfig(PolicyOverrides):
     rate_limit: dict[str, Any] = Field(default_factory=dict)
     question_autoclose: dict[str, Any] = Field(default_factory=dict)
     issue_index: dict[str, Any] = Field(default_factory=dict)
+    retro: dict[str, Any] = Field(default_factory=dict)
     sandbox: dict[str, Any] = Field(default_factory=dict)
 
     gateway: GatewayConfig | None = None
@@ -1026,6 +1049,9 @@ class FileConfig(PolicyOverrides):
             for entry in _merge_section(layers, "release", ReleaseConfig).models:
                 for model in _split_models(entry):
                     models.setdefault(model)
+            for entry in _merge_section(layers, "notes", NotesConfig).models:
+                for model in _split_models(entry):
+                    models.setdefault(model)
         return tuple(models)
 
     def resolve_repo(
@@ -1072,6 +1098,7 @@ class FileConfig(PolicyOverrides):
             pr_review=_merge_section(layers, "pr_review", PrReviewConfig),
             pr_template=_merge_section(layers, "pr_template", PrTemplateConfig),
             release=_merge_section(layers, "release", ReleaseConfig),
+            notes=_merge_section(layers, "notes", NotesConfig),
             media=_merge_section(layers, "media", MediaConfig),
         )
 

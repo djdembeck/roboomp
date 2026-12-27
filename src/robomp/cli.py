@@ -824,5 +824,258 @@ def config_check(as_json: bool) -> None:
     sys.exit(0 if not errors else 2)
 
 
+@main.group("notes")
+def notes_group() -> None:
+    """Inspect, curate, prune, and backfill per-repo institutional-memory notes."""
+
+
+@notes_group.command("list")
+@click.option("--repo", default=None, help="Filter by owner/repo.")
+@click.option(
+    "--status",
+    type=click.Choice(["active", "superseded", "stale", "graduated", "all"]),
+    default="active",
+    show_default=True,
+)
+@click.option(
+    "--path", "path_filter", default=None, help="Match notes overlapping this repo-relative path (requires --repo)."
+)
+@click.option("--limit", type=click.IntRange(min=1, max=500), default=50, show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
+def notes_list(repo: str | None, status: str, path_filter: str | None, limit: int, as_json: bool) -> None:
+    """List repository notes."""
+    cfg = _settings_or_die()
+    db = get_database(cfg.sqlite_path)
+    if path_filter and repo:
+        effective: Any = "active" if status == "all" else status
+        rows = db.notes_for_paths(repo, [path_filter], status=effective, limit=limit)
+    else:
+        rows = db.list_repo_notes(repo, status=status, limit=limit)  # type: ignore[arg-type]
+    if as_json:
+        click.echo(json.dumps([asdict(r) for r in rows], indent=2))
+        return
+    if not rows:
+        click.echo("no notes")
+        return
+    for r in rows:
+        paths = ", ".join(r.paths[:3]) if r.paths else "(repo-wide)"
+        click.echo(
+            f"#{r.id:<4} [{r.status:<10} {r.kind:<17} x{r.reinforcements} hits={r.hits}] {r.repo}  {r.title}  ({paths})"
+        )
+
+
+@notes_group.command("show")
+@click.argument("note_id", type=int)
+def notes_show(note_id: int) -> None:
+    """Display full details for one repository note."""
+    cfg = _settings_or_die()
+    db = get_database(cfg.sqlite_path)
+    row = db.get_repo_note(note_id)
+    if row is None:
+        click.echo(f"note #{note_id} not found", err=True)
+        sys.exit(1)
+    click.echo(f"Note #{row.id} [{row.status}] ({row.kind}) — {row.repo}")
+    click.echo(f"Title:          {row.title}")
+    click.echo(f"Origin:         {row.origin_kind}")
+    click.echo(f"Paths:          {', '.join(row.paths) or '(repo-wide)'}")
+    click.echo(f"Symbols:        {', '.join(row.symbols) or '(none)'}")
+    click.echo(f"Fix / Culprit:  {row.fix_sha or '-'} <- {row.culprit_sha or '-'}")
+    click.echo(f"Related PRs:    {', '.join(f'#{n}' for n in row.related_prs) or '(none)'}")
+    click.echo(f"Reinforcements: {row.reinforcements}   Hits: {row.hits}")
+    click.echo(f"Updated:        {row.updated_at}")
+    click.echo("")
+    click.echo(row.body)
+
+
+@notes_group.command("add")
+@click.option("--repo", required=True, help="Repository owner/repo.")
+@click.option("--title", required=True, help="Short scannable title.")
+@click.option("--body", required=True, help="Actionable note body (Rule / Why / Check).")
+@click.option(
+    "--kind",
+    type=click.Choice(["invariant", "sibling_checklist", "pitfall", "review_lesson"]),
+    default="invariant",
+    show_default=True,
+)
+@click.option("--path", "paths", multiple=True, help="Repo-relative path or dir prefix (repeatable).")
+@click.option("--symbol", "symbols", multiple=True, help="Symbol name (repeatable).")
+def notes_add(
+    repo: str,
+    title: str,
+    body: str,
+    kind: str,
+    paths: tuple[str, ...],
+    symbols: tuple[str, ...],
+) -> None:
+    """Create a repository note manually."""
+    cfg = _settings_or_die()
+    db = get_database(cfg.sqlite_path)
+    row = db.create_repo_note(
+        repo=repo.strip(),
+        kind=kind,  # type: ignore[arg-type]
+        title=title,
+        body=body,
+        paths=paths,
+        symbols=symbols,
+        origin_kind="manual",
+    )
+    click.echo(f"created note #{row.id}: {row.title}")
+
+
+@notes_group.command("status")
+@click.argument("note_id", type=int)
+@click.argument("new_status", type=click.Choice(["active", "superseded", "stale", "graduated"]))
+def notes_status(note_id: int, new_status: str) -> None:
+    """Update a note's lifecycle status (e.g. `graduated` after moving it into AGENTS.md)."""
+    cfg = _settings_or_die()
+    db = get_database(cfg.sqlite_path)
+    if not db.set_repo_note_status(note_id, new_status):  # type: ignore[arg-type]
+        click.echo(f"note #{note_id} not found", err=True)
+        sys.exit(1)
+    click.echo(f"note #{note_id} -> {new_status}")
+
+
+@notes_group.command("runs")
+@click.option("--repo", default=None, help="Filter by owner/repo.")
+@click.option("--limit", type=click.IntRange(min=1, max=500), default=30, show_default=True)
+def notes_runs(repo: str | None, limit: int) -> None:
+    """List recent regression-blame retro runs (including negative verdicts)."""
+    cfg = _settings_or_die()
+    db = get_database(cfg.sqlite_path)
+    rows = db.list_retro_runs(repo, limit=limit)
+    if not rows:
+        click.echo("no retro runs recorded")
+        return
+    for r in rows:
+        note_col = f"note=#{r.recorded_note_id}" if r.recorded_note_id is not None else "no-note"
+        culprit = r.culprit_sha[:10] if r.culprit_sha else "-"
+        click.echo(
+            f"{r.fix_sha[:10]} <- {culprit:<10} [{r.trigger_reason:<21} {r.origin_kind:<21} {note_col:<9}] "
+            f"{r.repo}  {r.fix_subject[:72]}"
+        )
+
+
+@notes_group.command("prune")
+@click.option(
+    "--repo", default=None, help="Repository owner/repo (defaults to every allowlisted repo with a local clone)."
+)
+@click.option("--repo-dir", type=click.Path(path_type=Path, file_okay=False, exists=True), default=None)
+@click.option("--ref", default=None, help="Git ref to verify paths against (default: origin/main or HEAD).")
+def notes_prune(repo: str | None, repo_dir: Path | None, ref: str | None) -> None:
+    """Mark notes stale when their declared paths no longer exist, and enforce per-file/dir caps."""
+    from robomp.notes import prune_stale_notes
+
+    cfg = _settings_or_die()
+    db = get_database(cfg.sqlite_path)
+    targets = [repo] if repo else sorted(cfg.repo_allowlist)
+    for target in targets:
+        profile = cfg.for_repo(target)
+        local_dir = repo_dir or (cfg.workspace_root / "_pool" / target.replace("/", "__"))
+        stale_ids: list[int] = []
+        if local_dir.is_dir():
+            stale_ids = prune_stale_notes(local_dir, db, target, ref=ref)
+        cap_ids = db.enforce_note_caps(
+            target,
+            max_per_file=profile.notes.max_notes_per_file,
+            max_per_dir=profile.notes.max_notes_per_dir,
+        )
+        click.echo(f"{target}: stale={len(stale_ids)} {stale_ids}, capped={len(cap_ids)} {cap_ids}")
+
+
+@notes_group.command("retro")
+@click.argument("repo")
+@click.argument("sha")
+@click.option("--repo-dir", type=click.Path(path_type=Path, file_okay=False, exists=True), default=None)
+@click.option("--default-branch", default="main", show_default=True)
+@click.option("--force", is_flag=True, help="Re-analyze even if SHA is already in retro_runs.")
+@click.option("--dry-run", is_flag=True, help="Run Stage 1 blame dossier only; print markdown without calling the LLM.")
+def notes_retro(
+    repo: str,
+    sha: str,
+    repo_dir: Path | None,
+    default_branch: str,
+    force: bool,
+    dry_run: bool,
+) -> None:
+    """Run regression-blame retro analysis on a single fix commit SHA."""
+    from robomp.retro import RetroService
+    from robomp.sandbox import SandboxManager
+
+    cfg = _settings_or_die()
+    db = get_database(cfg.sqlite_path)
+    github, transport = _build_github_and_transport(cfg)
+    sandbox = SandboxManager(cfg.workspace_root, transport=transport, profile_resolver=cfg.for_repo)
+    service = RetroService(settings=cfg, db=db, github=github, sandbox=sandbox)
+    local_dir = repo_dir or (cfg.workspace_root / "_pool" / repo.replace("/", "__"))
+    if not local_dir.is_dir():
+        click.echo(f"local clone not found at {local_dir}; pass --repo-dir", err=True)
+        sys.exit(2)
+    outcome = service.analyze_commit(
+        repo,
+        sha,
+        repo_dir=local_dir,
+        default_branch=default_branch,
+        trigger_override="manual",
+        force=force,
+        dry_run=dry_run,
+    )
+    if dry_run and outcome.dossier_markdown:
+        click.echo(outcome.dossier_markdown)
+        return
+    click.echo(
+        f"{outcome.fix_sha[:12]} status={outcome.status} trigger={outcome.trigger_reason} "
+        f"origin={outcome.origin_kind} note_id={outcome.note_id} {outcome.summary}"
+    )
+
+
+@notes_group.command("backfill")
+@click.argument("repo")
+@click.option("--repo-dir", type=click.Path(path_type=Path, file_okay=False, exists=True), default=None)
+@click.option("--default-branch", default="main", show_default=True)
+@click.option("--ref", default=None, help="Git ref to walk (default: origin/<default-branch>, fallback HEAD).")
+@click.option("--window", type=click.IntRange(min=1, max=2000), default=100, show_default=True)
+@click.option("--limit", type=click.IntRange(min=1, max=200), default=15, show_default=True)
+@click.option("--force", is_flag=True, help="Re-analyze SHAs already present in retro_runs.")
+@click.option("--dry-run", is_flag=True, help="Run Stage 1 blame pre-pass only without calling the LLM.")
+def notes_backfill(
+    repo: str,
+    repo_dir: Path | None,
+    default_branch: str,
+    ref: str | None,
+    window: int,
+    limit: int,
+    force: bool,
+    dry_run: bool,
+) -> None:
+    """Scan recent first-parent fix commits on `repo` through the regression-blame retro pipeline."""
+    from robomp.retro import RetroService
+    from robomp.sandbox import SandboxManager
+
+    cfg = _settings_or_die()
+    db = get_database(cfg.sqlite_path)
+    github, transport = _build_github_and_transport(cfg)
+    sandbox = SandboxManager(cfg.workspace_root, transport=transport, profile_resolver=cfg.for_repo)
+    service = RetroService(settings=cfg, db=db, github=github, sandbox=sandbox)
+    local_dir = repo_dir or (cfg.workspace_root / "_pool" / repo.replace("/", "__"))
+    if not local_dir.is_dir():
+        click.echo(f"local clone not found at {local_dir}; pass --repo-dir", err=True)
+        sys.exit(2)
+    outcomes = service.backfill_repo(
+        repo,
+        repo_dir=local_dir,
+        default_branch=default_branch,
+        ref=ref,
+        window=window,
+        limit=limit,
+        force=force,
+        dry_run=dry_run,
+    )
+    for out in outcomes:
+        click.echo(
+            f"{out.fix_sha[:10]}  {out.status:<18}  trigger={str(out.trigger_reason or '-'):<21}  "
+            f"note={str(out.note_id or '-'):<5}  {out.summary[:68]}"
+        )
+
+
 if __name__ == "__main__":
     main()

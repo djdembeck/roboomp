@@ -85,8 +85,8 @@ NEVER speculate optional labels; require explicit issue/comment evidence.
 1. Ack: one-sentence `gh_post_comment` (“Looking into this, will report back with a repro.”).
 2. Minimal repro → run → `repro_record(title, command, output, exit_code, reproduced=true)`.
 3. `gh_post_comment` repro outcome.
-4. Locate offending code; concretely name cause.
-5. Smallest root-cause diff; add/update regression-catching tests. `documentation`: doc artifact; re-read diff as test.
+4. Locate offending code; concretely name cause. Before changing existing non-trivial behavior, inspect its `git blame -w -L` commit message (so you preserve the constraint the prior change existed for) and call `search_notes` for the files you plan to edit.
+5. Smallest root-cause diff; check sibling code paths named in any matching repository notes; add/update regression-catching tests. `documentation`: doc artifact; re-read diff as test.
 6. Run affected tests; iterate green.
 7. MAY run formatter pre-commit.{{#if gates.has_mutating}} Safe to skip: `gh_push_branch`/`gh_open_pr` run {{gates.mutating_commands}} and amend the resulting diff into HEAD.{{/if}}
 8. Commit conventional `fix(scope): …` / `docs: …`; body REAL newlines (`-m` flags or `git commit -F <file>`, NEVER quoted `\n` in `-m`, which displays literal backslash-n). End body `Fixes #{{issue.number}}`.

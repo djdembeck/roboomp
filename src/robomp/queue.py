@@ -8,8 +8,12 @@ import os
 import traceback
 from collections.abc import Callable
 from contextlib import suppress
+from typing import TYPE_CHECKING
 
 from robomp import tasks
+
+if TYPE_CHECKING:
+    from robomp.retro import RetroService
 from robomp.cancellation import clear_current_event, set_current_event
 from robomp.config import Settings
 from robomp.db import Database, EventRow
@@ -37,12 +41,14 @@ class WorkerPool:
         sandbox: SandboxManager,
         git_transport: GitTransport,
         slot_pool: SlotPool | None = None,
+        retro: RetroService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.github = github
         self.sandbox = sandbox
         self.git_transport = git_transport
+        self.retro: RetroService | None = retro
         self._workers: list[asyncio.Task[None]] = []
         self._wakeup = asyncio.Event()
         self._stop = asyncio.Event()
@@ -566,7 +572,8 @@ class WorkerPool:
             )
         elif event == "pull_request" and action == "closed":
             pr = row.payload.get("pull_request") or {}
-            target_state = "merged" if bool(pr.get("merged")) else "closed"
+            merged = bool(pr.get("merged"))
+            target_state = "merged" if merged else "closed"
             await tasks.cleanup_workspace(
                 settings=self.settings,
                 db=self.db,
@@ -574,6 +581,8 @@ class WorkerPool:
                 payload=row.payload,
                 target_state=target_state,
             )
+            if merged and self.retro is not None and row.repo:
+                self.retro.schedule_merged_pr(row.repo, row.payload)
         else:
             log.info("no-op dispatch", extra={"event": event, "action": action})
 

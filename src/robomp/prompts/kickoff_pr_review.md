@@ -14,6 +14,14 @@ PR head checked out at cwd. Read-only review: classify, rank, comment; NEVER mer
 - Scope: THIS diff; no unrelated refactors, re-architecture, or unclaimed features.
 </critical>
 
+{{#if repo_notes}}
+# Repository notes for the files in this PR
+
+Prior regressions, invariants, and sibling-path checklists for files this PR touches — verify the diff honors each applicable note:
+
+{{repo_notes}}
+
+{{/if}}
 # Phase 0 — orient
 
 1. `fetch_pr`: title, body, linked issue (`Fixes #N`); understand claimed behavior before judging it.

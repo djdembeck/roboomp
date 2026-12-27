@@ -35,7 +35,7 @@ from omp_rpc import (
     ToolExecutionStartEvent,
 )
 
-from robomp import host_tools, persona, pragmas
+from robomp import blame, host_tools, notes, persona, pragmas
 from robomp.artifact_cache import ArtifactCache
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
@@ -533,6 +533,7 @@ def _build_prompt(
     directive: DirectiveInfo | None = None,
     thread: tuple[ThreadMessage, ...] = (),
     resuming: bool = False,
+    repo_notes: str = "",
 ) -> str:
     if task_kind == "handle_release_ci":
         assert inputs.release is not None
@@ -560,12 +561,19 @@ def _build_prompt(
             issue=inputs.issue,
             workspace=inputs.workspace,
             candidates=duplicate_candidates(inputs.db, inputs.issue),
+            repo_notes=repo_notes,
             profile=profile,
         )
     if task_kind == "review_pr":
         assert inputs.issue is not None
         assert pr is not None
-        return persona.kickoff_pr_review(repo=inputs.repo, pr=pr, workspace=inputs.workspace, profile=profile)
+        return persona.kickoff_pr_review(
+            repo=inputs.repo,
+            pr=pr,
+            workspace=inputs.workspace,
+            repo_notes=repo_notes,
+            profile=profile,
+        )
     if task_kind == "handle_comment":
         assert inputs.issue is not None
         assert comment is not None
@@ -1022,10 +1030,19 @@ async def run_task(
         release=release_binding,
         repo_profile=repo_profile,
     )
+    # Seed consulted note IDs from prior tool calls on this issue (for `--continue` resumes).
+    bindings.consulted_note_ids.update(inputs.db.consulted_note_ids_for_issue(bindings.issue_key))
     # Interrupted between the verdict and the move: nothing is left to triage.
     if inputs.light and task_kind == "triage_issue" and _verdict_opens_pr(inputs, bindings):
         raise WorkSlotNeeded
     resuming = _has_prior_session(inputs.workspace.session_dir)
+    repo_notes_md = _select_kickoff_notes(
+        task_kind=task_kind,
+        inputs=inputs,
+        bindings=bindings,
+        pr=pr,
+        resuming=resuming,
+    )
     prompt = _build_prompt(
         task_kind,
         inputs,
@@ -1037,6 +1054,7 @@ async def run_task(
         directive=directive,
         thread=thread,
         resuming=resuming,
+        repo_notes=repo_notes_md,
     )
     try:
         result = await asyncio.to_thread(
@@ -1059,6 +1077,47 @@ async def run_task(
         if not review_mode:
             await asyncio.to_thread(_capture_artifact_caches, inputs)
         return result
+
+
+def _select_kickoff_notes(
+    *,
+    task_kind: str,
+    inputs: TaskInputs,
+    bindings: ToolBindings,
+    pr: PullRequestInfo | None,
+    resuming: bool,
+) -> str:
+    """Resolve Turn-0 repository notes for `triage_issue` and `review_pr`, tracking hits."""
+    notes_cfg = bindings.repo_profile.notes
+    if not notes_cfg.enabled or notes_cfg.max_injected_notes <= 0 or resuming:
+        return ""
+    matched: list[Any] = []
+    if task_kind == "review_pr" and pr is not None:
+        repo_dir = Path(inputs.workspace.repo_dir)
+        touched = blame.changed_files_between(repo_dir, f"origin/{pr.base_ref}", "HEAD", triple_dot=True)
+        if not touched and pr.base_ref != inputs.repo.default_branch:
+            touched = blame.changed_files_between(
+                repo_dir, f"origin/{inputs.repo.default_branch}", "HEAD", triple_dot=True
+            )
+        if touched:
+            matched = notes.relevant_notes_for_paths(
+                inputs.db,
+                inputs.repo.full_name,
+                touched,
+                limit=notes_cfg.max_injected_notes,
+            )
+    elif task_kind == "triage_issue" and inputs.issue is not None:
+        matched = notes.relevant_notes_for_issue(
+            inputs.db,
+            inputs.issue,
+            limit=notes_cfg.max_injected_notes,
+        )
+    if not matched:
+        return ""
+    note_ids = [note.id for note in matched]
+    bindings.consulted_note_ids.update(note_ids)
+    inputs.db.increment_note_hits(note_ids)
+    return notes.render_notes_markdown(matched)
 
 
 def _is_pr_head_checkout(task_kind: str, workspace: Workspace) -> bool:
