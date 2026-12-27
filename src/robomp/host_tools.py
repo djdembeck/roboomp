@@ -28,7 +28,7 @@ from robomp.artifact_cache import ArtifactCache, _match_required_files
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.config import Settings
 from robomp.db import Database, IssueState, issue_key
-from robomp.git_ops import GitCommandError, HeadDriftError
+from robomp.git_ops import SECRET_ENV_KEYS, GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IMAGE_EXTENSIONS, GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from robomp.issue_index import entry_state, parse_search_query
@@ -47,12 +47,6 @@ from robomp.sandbox import (
 )
 
 log = logging.getLogger(__name__)
-_REPO_COMMAND_SCRUBBED_ENV_KEYS: tuple[str, ...] = (
-    "GITHUB_TOKEN",
-    "GITHUB_WEBHOOK_SECRET",
-    "ROBOMP_REPLAY_TOKEN",
-    "ROBOMP_GH_PROXY_HMAC_KEY",
-)
 _AGENT_HOME = Path("/srv/agent-home")
 _PRE_PR_CHECK_MAX_OUTPUT = 12_000
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -273,7 +267,7 @@ def _repo_command_env(bindings: ToolBindings) -> dict[str, str]:
     host-side pre-publish gates validate a different machine than the agent saw.
     """
     env = os.environ.copy()
-    for key in _REPO_COMMAND_SCRUBBED_ENV_KEYS:
+    for key in SECRET_ENV_KEYS:
         env[key] = ""
     settings = bindings.settings
     agent_home = settings.agent_home_dir if settings is not None and settings.agent_home_dir else _AGENT_HOME
@@ -455,7 +449,7 @@ def build_missing_artifact_caches(
             continue
         extra: dict[str, Any] = {"workspace": bindings.workspace.workspace_key, "repo": repo, "cache": spec.name}
         try:
-            key = artifact_compute_key(repo_dir, spec)
+            key = artifact_compute_key(repo_dir, spec, slot_uid=bindings.slot_uid)
         except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
             log.warning("artifact_cache build key compute failed", extra={**extra, "err": str(exc)})
             results.append({"name": spec.name, "status": "failed", "error": f"key compute failed: {exc}"})
@@ -1043,9 +1037,6 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
         _raise_command(
             f"refusing to push: branch={branch!r} does not match workspace branch {bindings.workspace.branch!r}."
         )
-    # Re-pin the configured identity right before push (cheap; idempotent).
-    _run_repo_command(bindings, ["git", "config", "user.email", bindings.author_email])
-    _run_repo_command(bindings, ["git", "config", "user.name", bindings.author_name])
     # Cosmetic repair BEFORE the head snapshot: commits whose messages carry
     # shell-literal `\n` escapes are rewritten in place (message-only).
     _repair_commit_message_escapes(bindings, args, tool_name=tool_name)

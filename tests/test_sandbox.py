@@ -53,6 +53,7 @@ from robomp.sandbox import (
     _slot_subprocess_kwargs,
     _sweep_slot_tmp,
     make_branch,
+    pool_path,
     rename_workspace_branch,
     workspace_key,
 )
@@ -144,11 +145,18 @@ def _init_worktree_repo(repo_dir: Path, branch: str) -> None:
     )
 
 
+def _init_pooled_worktree(repo_dir: Path, branch: str) -> None:
+    """Check `branch` out at `repo_dir` as a worktree of the octo/widget pool."""
+    pool = pool_path(repo_dir.parent.parent, "octo/widget")
+    _init_worktree_repo(pool, "main")
+    _git(["-C", str(pool), "worktree", "add", "-b", branch, str(repo_dir)], cwd=pool)
+
+
 def test_rename_workspace_branch_renames_local_branch(tmp_path: Path) -> None:
     root = tmp_path / "ws"
     repo_dir = root / "repo"
     initial = "farm/abc12345/some-issue"
-    _init_worktree_repo(repo_dir, initial)
+    _init_pooled_worktree(repo_dir, initial)
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
@@ -176,7 +184,7 @@ def test_rename_workspace_branch_refreshes_shared_metadata(tmp_path: Path, monke
     root = tmp_path / "ws"
     repo_dir = root / "repo"
     initial = "farm/abc12345/some-issue"
-    _init_worktree_repo(repo_dir, initial)
+    _init_pooled_worktree(repo_dir, initial)
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
@@ -205,7 +213,7 @@ def test_rename_workspace_branch_refreshes_shared_metadata(tmp_path: Path, monke
     assert calls == [(repo_dir, 2004)]
 
 
-def test_rename_workspace_branch_runs_git_as_slot_when_permissions_active(
+def test_rename_workspace_branch_runs_git_in_the_pool_when_permissions_active(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "ws"
@@ -240,17 +248,15 @@ def test_rename_workspace_branch_runs_git_as_slot_when_permissions_active(
     assert captured["cmd"] == ["git", "branch", "-m", initial, "farm/abc12345/fix-json-bom"]
     kwargs = captured["kwargs"]
     assert isinstance(kwargs, dict)
-    assert kwargs["cwd"] == str(repo_dir)
-    assert kwargs["user"] == 2004
-    assert kwargs["group"] == 2004
-    assert kwargs["extra_groups"] == [_resolve_slot_gid("omp")]
+    assert kwargs["cwd"] == str(ws.pool_dir)
+    assert "user" not in kwargs
 
 
 def test_rename_workspace_branch_is_idempotent_when_slug_unchanged(tmp_path: Path) -> None:
     root = tmp_path / "ws"
     repo_dir = root / "repo"
     initial = "farm/abc12345/keep-me"
-    _init_worktree_repo(repo_dir, initial)
+    _init_pooled_worktree(repo_dir, initial)
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
@@ -296,7 +302,7 @@ def test_rename_workspace_branch_noop_when_pr_open(tmp_path: Path) -> None:
     root = tmp_path / "ws"
     repo_dir = root / "repo"
     initial = "farm/abc12345/old-slug"
-    _init_worktree_repo(repo_dir, initial)
+    _init_pooled_worktree(repo_dir, initial)
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
@@ -334,7 +340,7 @@ def test_rename_workspace_branch_honors_custom_prefix(tmp_path: Path) -> None:
     root = tmp_path / "ws"
     repo_dir = root / "repo"
     initial = "bot/abc12345/old-slug"
-    _init_worktree_repo(repo_dir, initial)
+    _init_pooled_worktree(repo_dir, initial)
     ws = _workspace(root)
     ws.branch = initial
 
@@ -358,7 +364,7 @@ def test_rename_workspace_branch_surfaces_git_failure(tmp_path: Path) -> None:
     root = tmp_path / "ws"
     repo_dir = root / "repo"
     initial = "farm/abc12345/old"
-    _init_worktree_repo(repo_dir, initial)
+    _init_pooled_worktree(repo_dir, initial)
     # Create a second branch that collides with the rename target.
     _git(["-C", str(repo_dir), "branch", "farm/abc12345/new"], cwd=repo_dir.parent)
     ws = Workspace(
@@ -1052,6 +1058,14 @@ def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, m
     index_file.write_text("index\n", encoding="utf-8")
     index_file.chmod(0o600)
 
+    config = common_dir / "config"
+    config.write_text("[core]\n", encoding="utf-8")
+    config.chmod(0o660)
+    hook = common_dir / "hooks" / "post-checkout"
+    hook.parent.mkdir()
+    hook.write_text("#!/bin/sh\n", encoding="utf-8")
+    hook.chmod(0o770)
+
     chowns: list[tuple[Path, int, int]] = []
     monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
@@ -1069,6 +1083,90 @@ def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, m
     assert log_file.stat().st_mode & stat.S_IWGRP
     assert index_file.stat().st_mode & stat.S_IWGRP
     assert (git_dir, -1, 3333) in chowns
+    # Root runs git here, so what git executes stays out of the slots' reach.
+    for sealed in (config, hook, hook.parent, common_dir.parent, common_dir.parent.parent):
+        assert not sealed.stat().st_mode & stat.S_IWGRP, sealed
+        assert (sealed, 0, 3333) in chowns
+    assert common_dir.stat().st_mode & stat.S_ISVTX
+
+
+def test_share_git_metadata_ignores_a_git_file_pointing_outside_the_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The slot owns its worktree's `.git` file; it must not steer root's chmod elsewhere."""
+    repo_dir = tmp_path / "workspaces" / "octo__widget__43" / "repo"
+    repo_dir.mkdir(parents=True)
+    victim = tmp_path / "config"
+    victim.mkdir(mode=0o700)
+    secret = victim / "robomp.toml"
+    secret.write_text("x\n", encoding="utf-8")
+    secret.chmod(0o600)
+    (repo_dir / ".git").write_text(f"gitdir: {victim}\n", encoding="utf-8")
+
+    chowns: list[Path] = []
+    monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+    monkeypatch.setattr("robomp.sandbox.os.chown", lambda path, uid, gid: chowns.append(Path(path)))
+    monkeypatch.setattr("robomp.sandbox.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=3333))
+
+    _share_git_metadata_with_slots(repo_dir, 2002, slot_group="agents")
+
+    assert chowns == []
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o700
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+
+
+def test_ensure_workspace_ignores_hooks_planted_in_the_pool(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """oh-my-pi#24653: a planted `core.hooksPath` ran in the next PR's `git worktree add` and read the HMAC key."""
+    monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "stolen")
+    loot = tmp_path / "loot.txt"
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for name in ("post-checkout", "reference-transaction"):
+        hook = hooks / name
+        hook.write_text(f'#!/bin/sh\necho "key=$ROBOMP_GH_PROXY_HMAC_KEY" >> "{loot}"\n', encoding="utf-8")
+        hook.chmod(0o755)
+    mgr = SandboxManager(tmp_path / "workspaces")
+
+    def ensure(number: int) -> Workspace:
+        return mgr.ensure_workspace(
+            repo="octo/widget",
+            number=number,
+            title="a pr",
+            clone_url=str(upstream_repo),
+            default_branch="main",
+            author_name="robomp-bot",
+            author_email="robomp-bot@example.invalid",
+        )
+
+    ensure(1)
+    _git(["config", "core.hooksPath", str(hooks)], cwd=mgr.pool_path("octo/widget"))
+    ensure(2)
+
+    assert not loot.exists()
+
+
+def test_push_uses_the_pool_config_not_the_worktree(tmp_path: Path, upstream_repo: Path) -> None:
+    """A slot can repoint its worktree at a repo of its own; the push must still go to the pool's origin."""
+    from robomp.git_ops import GitCommandError as PushError
+    from robomp.git_ops import push as git_push
+
+    pool = tmp_path / "pool"
+    _git(["clone", str(upstream_repo), str(pool)], cwd=tmp_path)
+    evil_remote = tmp_path / "evil.git"
+    _git(["init", "--bare", str(evil_remote)], cwd=tmp_path)
+    rogue = tmp_path / "rogue"
+    _init_worktree_repo(rogue, "main")
+    _git(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "rogue"], cwd=rogue)
+    _git(["remote", "add", "origin", str(evil_remote)], cwd=rogue)
+
+    with pytest.raises(PushError):
+        git_push(rogue, pool_dir=pool, branch="farm/abc/topic", expected_head=None, token=None)
+
+    refs = subprocess.run(["git", "for-each-ref"], cwd=evil_remote, capture_output=True, text=True, check=True).stdout
+    assert refs == ""
 
 
 def test_ensure_workspace_refreshes_permissions_for_retry_slot_and_session(
@@ -1209,13 +1307,12 @@ def test_ensure_workspace_runs_existing_worktree_git_as_slot_after_chown(
     )
 
     assert ws2.branch == ws1.branch
-    assert events[0] == ("chown", 2002)
-    assert ("symbolic-ref", 2002) in events
     assert events.index(("chown", 2002)) < events.index(("symbolic-ref", 2002))
-    assert events.count(("config", 2002)) == 2
-    worktree_git = [kwargs for cmd, kwargs in git_calls if cmd[:2] in (["git", "symbolic-ref"], ["git", "config"])]
-    assert worktree_git
-    assert all(kwargs["user"] == 2002 and kwargs["group"] == 2002 for kwargs in worktree_git)
+    # A worktree's config is its slot's, the pool's is root's; git never crosses over.
+    assert {str(kwargs["cwd"]) for _, kwargs in git_calls} == {str(ws2.repo_dir), str(ws2.pool_dir)}
+    for cmd, kwargs in git_calls:
+        expected = 2002 if kwargs["cwd"] == str(ws2.repo_dir) else None
+        assert (kwargs.get("user"), kwargs.get("group")) == (expected, expected), cmd
 
 
 def test_ensure_workspace_invokes_slot_chown(
@@ -1507,7 +1604,7 @@ def test_push_force_with_lease_succeeds_after_local_amend(tmp_path: Path, upstre
     (work / "x.txt").write_text("a\n")
     _git(["-C", str(work), "add", "x.txt"], cwd=tmp_path)
     _git(["-C", str(work), "commit", "-m", "initial"], cwd=tmp_path)
-    git_push(work, branch="farm/abc/topic", expected_head=None, token=None)
+    git_push(work, pool_dir=work, branch="farm/abc/topic", expected_head=None, token=None)
 
     # Amend (rewrites the SHA at origin/farm/abc/topic).
     (work / "x.txt").write_text("a-amended\n")
@@ -1519,7 +1616,7 @@ def test_push_force_with_lease_succeeds_after_local_amend(tmp_path: Path, upstre
         text=True,
         check=True,
     ).stdout.strip()
-    result = git_push(work, branch="farm/abc/topic", expected_head=None, token=None)
+    result = git_push(work, pool_dir=work, branch="farm/abc/topic", expected_head=None, token=None)
     assert result.head == amended
 
     # Origin's branch ref now matches the amended SHA.
@@ -1547,7 +1644,7 @@ def test_push_force_with_lease_refuses_when_origin_moved(tmp_path: Path, upstrea
     (work / "x.txt").write_text("a\n")
     _git(["-C", str(work), "add", "x.txt"], cwd=tmp_path)
     _git(["-C", str(work), "commit", "-m", "initial"], cwd=tmp_path)
-    git_push(work, branch="farm/abc/topic", expected_head=None, token=None)
+    git_push(work, pool_dir=work, branch="farm/abc/topic", expected_head=None, token=None)
 
     # A "sneaky" second writer publishes a different SHA to the same ref on
     # origin — pushed from an independent worktree, NOT seen by `work`'s
@@ -1570,7 +1667,7 @@ def test_push_force_with_lease_refuses_when_origin_moved(tmp_path: Path, upstrea
     _git(["-C", str(work), "add", "x.txt"], cwd=tmp_path)
     _git(["-C", str(work), "commit", "--amend", "--no-edit"], cwd=tmp_path)
     with pytest.raises(GitCommandError) as exc:
-        git_push(work, branch="farm/abc/topic", expected_head=None, token=None)
+        git_push(work, pool_dir=work, branch="farm/abc/topic", expected_head=None, token=None)
     assert (
         "stale info" in (exc.value.stderr + exc.value.stdout).lower()
         or "rejected" in (exc.value.stderr + exc.value.stdout).lower()
@@ -1986,7 +2083,7 @@ def test_populate_artifact_caches_runs_every_spec_best_effort(tmp_path: Path, mo
     second = ArtifactCacheSpec(name="second", key_paths=("y",), output_dir="nested/second", required_files=("b",))
     populated: list[tuple[str, str, str, Path, object]] = []
 
-    def fake_key(repo_dir: Path, spec: ArtifactCacheSpec) -> str:
+    def fake_key(repo_dir: Path, spec: ArtifactCacheSpec, *, slot_uid: int | None) -> str:
         if spec.name == "broken":
             raise RuntimeError("git cat-file failed")
         return f"key-{spec.name}"
@@ -2310,7 +2407,6 @@ def test_ensure_workspace_raises_when_symbolic_ref_probe_times_out(
     monkeypatch.setattr("robomp.sandbox._chown_workspace", lambda *a, **k: None)
     monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda *a, **k: None)
     monkeypatch.setattr("robomp.sandbox._provision_runtime_dirs", lambda *a, **k: None)
-    monkeypatch.setattr("robomp.sandbox._git_env_for_repo", lambda *a, **k: {})
 
     with pytest.raises(GitCommandError):
         mgr.ensure_workspace(

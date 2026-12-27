@@ -444,7 +444,7 @@ async def test_run_task_preserves_impl_authorized_when_resuming(
 
     assert result == "ok"
     assert captured == {"impl_authorized": True}
-    assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ("--continue",)
+    assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ("--no-extensions", "--continue")
 
 
 @pytest.mark.asyncio
@@ -461,7 +461,7 @@ async def test_run_rpc_passes_continue_when_session_jsonl_present(tmp_path: Path
         )
     finally:
         loop.close()
-    assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ("--continue",)
+    assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ("--no-extensions", "--continue")
 
 
 _REPO_AGENT_TOML = """
@@ -534,7 +534,7 @@ async def test_run_rpc_omits_continue_when_session_empty(
         )
     finally:
         loop.close()
-    assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ()
+    assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ("--no-extensions",)
     client_kwargs = _FakeRpcClient.instances[0].kwargs
     assert client_kwargs["max_event_history"] == settings.max_event_history
     assert client_kwargs["env"]["HOME"] == str(agent_home)
@@ -1407,7 +1407,7 @@ def test_capture_artifact_caches_no_op_without_specs(
 ) -> None:
     cache = _RecordingArtifactCache()
     inputs = _make_capture_inputs(tmp_path, settings, cache=cache, with_native_artifacts=True, specs=())
-    monkeypatch.setattr(worker, "artifact_compute_key", lambda _repo_dir, _spec: "cafef00d")
+    monkeypatch.setattr(worker, "artifact_compute_key", lambda _repo_dir, _spec, *, slot_uid: "cafef00d")
     worker._capture_artifact_caches(inputs)
     assert cache.capture_calls == []
 
@@ -1440,7 +1440,7 @@ def test_capture_artifact_caches_swallows_capture_exception(
     cache = _RecordingArtifactCache(raise_on_capture=True)
     inputs = _make_capture_inputs(tmp_path, settings, cache=cache, with_native_artifacts=True)
     # Bypass git: stub the key compute so capture is reached.
-    monkeypatch.setattr(worker, "artifact_compute_key", lambda _repo_dir, _spec: "deadbeef")
+    monkeypatch.setattr(worker, "artifact_compute_key", lambda _repo_dir, _spec, *, slot_uid: "deadbeef")
     # Must not propagate the RuntimeError.
     worker._capture_artifact_caches(inputs)
     assert len(cache.capture_calls) == 1
@@ -1456,7 +1456,7 @@ def test_capture_artifact_caches_records_each_present_spec(
     inputs = _make_capture_inputs(
         tmp_path, settings, cache=cache, with_native_artifacts=True, specs=(missing, _CAPTURE_SPEC)
     )
-    monkeypatch.setattr(worker, "artifact_compute_key", lambda _repo_dir, spec: f"key-{spec.name}")
+    monkeypatch.setattr(worker, "artifact_compute_key", lambda _repo_dir, spec, *, slot_uid: f"key-{spec.name}")
     worker._capture_artifact_caches(inputs)
     assert cache.capture_calls == [
         (

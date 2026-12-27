@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from robomp.git_ops import _slot_subprocess_kwargs, git_env
 from robomp.repo_config import ArtifactCacheSpec
 
 log = logging.getLogger(__name__)
@@ -73,25 +74,10 @@ def target_triple() -> str:
     return f"{_normalize_platform()}-{_normalize_arch()}"
 
 
-def _git_safe_directory_env(repo_dir: Path) -> dict[str, str]:
-    """Env overlay that whitelists ``repo_dir`` for git's safe.directory check.
-
-    The orchestrator runs as root but workspaces are owned by the slot UID.
-    Without this whitelist, every git invocation from the orchestrator on a
-    slot-owned repo aborts with "fatal: detected dubious ownership". Mirrors
-    ``robomp.sandbox._safe_directory_env`` but kept local to avoid a circular
-    import (sandbox imports this module).
-    """
-    env = os.environ.copy()
-    count = int(env.get("GIT_CONFIG_COUNT", "0"))
-    env[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
-    env[f"GIT_CONFIG_VALUE_{count}"] = str(repo_dir)
-    env["GIT_CONFIG_COUNT"] = str(count + 1)
-    return env
-
-
-def compute_key(repo_dir: Path, spec: ArtifactCacheSpec, *, target: str | None = None) -> str:
-    """Hash the cache definition and git tree hashes of ``spec.key_paths``.
+def compute_key(
+    repo_dir: Path, spec: ArtifactCacheSpec, *, target: str | None = None, slot_uid: int | None = None
+) -> str:
+    """Hash the cache definition and git tree hashes of ``spec.key_paths``, reading ``repo_dir`` as its slot.
 
     Uses ``git cat-file --batch-check`` for one subprocess invocation. Missing
     paths fold in as a fixed null hash so the key remains deterministic
@@ -109,8 +95,9 @@ def compute_key(repo_dir: Path, spec: ArtifactCacheSpec, *, target: str | None =
         text=True,
         capture_output=True,
         check=True,
-        env=_git_safe_directory_env(repo_dir),
+        env=git_env(repo_dir),
         timeout=120.0,
+        **_slot_subprocess_kwargs(slot_uid),
     )
     return _key_from_lines(proc.stdout.splitlines(), spec, target)
 

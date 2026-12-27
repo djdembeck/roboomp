@@ -22,6 +22,7 @@ from robomp.backlog import BacklogItem, sweep_backlog
 from robomp.config import Settings, load_settings
 from robomp.db import INACTIVE_EVENT_STATES, Database, get_database
 from robomp.doctor import run_doctor
+from robomp.git_ops import drop_secret_env
 from robomp.github_backend import GitHubBackend
 from robomp.host_tools import ReleaseToolContext, ToolBindings
 from robomp.init_cmd import DEFAULT_MODEL, STACK_PRESETS, ProjectSpec, scaffold_project
@@ -129,6 +130,7 @@ def serve() -> None:
     cfg = _settings_or_die()
     if not cfg.repo_allowlist:
         raise click.ClickException(_missing_manifest_hint(_config_paths()))
+    drop_secret_env()
     configure_logging(cfg.log_dir)
     cfg.ensure_paths()
     app = create_app(cfg)

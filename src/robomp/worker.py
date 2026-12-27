@@ -41,7 +41,7 @@ from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
 from robomp.config import Settings
 from robomp.db import Database, issue_key
-from robomp.git_ops import DirtyState, inspect_dirty_state
+from robomp.git_ops import SECRET_ENV_KEYS, DirtyState, inspect_dirty_state
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
@@ -147,15 +147,6 @@ def _resolve_pragma_overrides(
     thinking_override = pragmas.resolve_thinking_level(thinking_value) if thinking_value else None
     return model_override, thinking_override
 
-
-_SCRUBBED_ENV_KEYS: tuple[str, ...] = (
-    # Secrets that MUST NOT reach the agent subprocess; an agent with the
-    # `bash` tool could otherwise `printenv` them out of roboomp's env.
-    "GITHUB_TOKEN",
-    "GITHUB_WEBHOOK_SECRET",
-    "ROBOMP_REPLAY_TOKEN",
-    "ROBOMP_GH_PROXY_HMAC_KEY",
-)
 
 _AGENT_HOME = Path("/srv/agent-home")
 _AGENT_HOME_STAGE = Path("/srv/agent-home-stage")
@@ -271,7 +262,7 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
         _ensure_agent_run_dir(agent_home, settings.slot_group)
     else:
         agent_home = None
-    env = dict.fromkeys(_SCRUBBED_ENV_KEYS, "")
+    env = dict.fromkeys(SECRET_ENV_KEYS, "")
     # Usage attribution: the pi-native gateway transport forwards this label
     # (x-omp-app) so broker-side per-client burn tracking shows `robomp`
     # instead of an anonymous gateway client.
@@ -757,7 +748,9 @@ def _run_rpc_blocking(
     if not inputs.light and not _is_pr_head_checkout(task_kind, inputs.workspace):
         host_tools.build_missing_artifact_caches(bindings, artifact_cache=inputs.artifact_cache)
     resuming = _has_prior_session(bindings.workspace.session_dir)
-    extra_args: tuple[str, ...] = ("--continue",) if resuming else ()
+    # The worktree can hold a fork's PR, whose `.omp/extensions` would run
+    # inside the agent process and could issue host tool calls itself.
+    extra_args: tuple[str, ...] = ("--no-extensions", *(("--continue",) if resuming else ()))
     log.info(
         "rpc_resume",
         extra={
@@ -1157,7 +1150,7 @@ def _capture_artifact_caches(inputs: TaskInputs) -> None:
         if not src_dir.exists():
             continue
         try:
-            key = artifact_compute_key(workspace.repo_dir, spec)
+            key = artifact_compute_key(workspace.repo_dir, spec, slot_uid=inputs.slot_uid)
         except Exception as exc:
             log.debug(
                 "artifact_cache capture key compute failed",

@@ -90,11 +90,12 @@ def upstream_repo(tmp_path: Path) -> Path:
 
 
 def _stage_workspace(cfg: Settings, upstream: Path, repo: str, number: int, branch: str) -> tuple[Path, str]:
-    """Pre-stage a workspace clone with one new commit on `branch`."""
+    """Pre-stage a pool worktree with one new commit on `branch`."""
+    pool_dir = _stage_pool(cfg, upstream, repo)
     ws_dir = Path(cfg.workspace_root) / workspace_key(repo, number)
     ws_dir.mkdir(parents=True, exist_ok=True)
     repo_dir = ws_dir / "repo"
-    _git(["clone", str(upstream), str(repo_dir)], ws_dir)
+    _git(["-C", str(pool_dir), "worktree", "add", "--detach", str(repo_dir), "origin/main"], ws_dir)
     _git(["-C", str(repo_dir), "config", "user.email", "t@t"], ws_dir)
     _git(["-C", str(repo_dir), "config", "user.name", "t"], ws_dir)
     _git(["-C", str(repo_dir), "checkout", "-b", branch], ws_dir)
@@ -167,9 +168,7 @@ async def _async_client(app) -> httpx.AsyncClient:
     )
 
 
-def test_read_remote_urls_uses_safe_directory_and_slot_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_read_remote_urls_withholds_secrets_from_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from robomp.proxy import server as proxy_server
 
     captured: dict[str, object] = {}
@@ -183,25 +182,14 @@ def test_read_remote_urls_uses_safe_directory_and_slot_identity(
         return subprocess.CompletedProcess(cmd, 0, "https://github.com/octo/widget.git\n", "")
 
     monkeypatch.setattr("robomp.proxy.server.subprocess.run", fake_run)
-    monkeypatch.setattr(
-        "robomp.proxy.server._slot_subprocess_kwargs",
-        lambda uid: {"user": uid, "group": uid, "extra_groups": [2000], "umask": 0o002},
-    )
 
-    result = proxy_server._read_remote_urls(repo_dir, slot_uid=2001)
+    result = proxy_server._read_remote_urls(repo_dir)
     assert "https://github.com/octo/widget.git" in result
 
     env = captured["env"]
     assert isinstance(env, dict)
-    assert env["GIT_CONFIG_COUNT"] == "1"
-    assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
-    assert env["GIT_CONFIG_VALUE_0"] == str(repo_dir)
     assert "GITHUB_TOKEN" not in env
     assert "ROBOMP_GIT_HTTP_AUTH" not in env
-    assert captured["user"] == 2001
-    assert captured["group"] == 2001
-    assert captured["extra_groups"] == [2000]
-    assert captured["umask"] == 0o002
 
 
 # ============================================================================
@@ -1376,6 +1364,54 @@ async def test_git_push_rejects_attacker_origin(proxy_settings: Settings, upstre
     assert resp.status_code == 400, resp.text
     # The legit upstream never received the branch — proves push wasn't run.
     assert not _bare_has_branch(upstream_repo, branch)
+
+
+async def test_git_push_refuses_branches_outside_the_bot_prefix(proxy_settings: Settings, upstream_repo: Path) -> None:
+    """A validly signed push to `main` is what a stolen HMAC key buys; it must not land."""
+    _, head = _stage_workspace(proxy_settings, upstream_repo, "octo/widget", 1, "farm/abc/feature")
+    before = _git(["-C", str(upstream_repo), "rev-parse", "main"], upstream_repo).stdout
+    app = _build_app(proxy_settings)
+    async with await _async_client(app) as client:
+        for branch in ("main", "refs/heads/main", "farm", "farmer/x"):
+            body = json.dumps(
+                {
+                    "repo": "octo/widget",
+                    "workspace_key": "octo__widget__1",
+                    "branch": branch,
+                    "expected_head": head,
+                }
+            ).encode()
+            resp = await client.post(
+                "/gh/v1/git/push",
+                content=body,
+                headers={**_signed("POST", "/gh/v1/git/push", body), "Content-Type": "application/json"},
+            )
+            assert resp.status_code == 403, f"{branch}: {resp.text}"
+    assert _git(["-C", str(upstream_repo), "rev-parse", "main"], upstream_repo).stdout == before
+    assert not _bare_has_branch(upstream_repo, "farmer/x")
+
+
+async def test_git_push_release_refused_while_releases_are_off(proxy_settings: Settings, upstream_repo: Path) -> None:
+    _, head = _stage_workspace(proxy_settings, upstream_repo, "octo/widget", 1, "farm/abc/feature")
+    before = _git(["-C", str(upstream_repo), "rev-parse", "main"], upstream_repo).stdout
+    app = _build_app(proxy_settings)
+    body = json.dumps(
+        {
+            "repo": "octo/widget",
+            "workspace_key": "octo__widget__1",
+            "branch": "main",
+            "tag": "v1.2.3",
+            "expected_head": head,
+        }
+    ).encode()
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/git/push_release",
+            content=body,
+            headers={**_signed("POST", "/gh/v1/git/push_release", body), "Content-Type": "application/json"},
+        )
+    assert resp.status_code == 403, resp.text
+    assert _git(["-C", str(upstream_repo), "rev-parse", "main"], upstream_repo).stdout == before
 
 
 async def test_git_push_rejects_origin_with_wrong_repo(proxy_settings: Settings, upstream_repo: Path) -> None:

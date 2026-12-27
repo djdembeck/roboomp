@@ -79,9 +79,9 @@ Point a repository webhook at `https://<host>/webhook/github` (content type JSON
 The shipped `docker-compose.yml` runs two hardened containers:
 
 - **`robomp`** — orchestrator + agents. Holds no forge token: every API call and git push goes through the proxy, signed with `ROBOMP_GH_PROXY_HMAC_KEY`.
-- **`gh-proxy`** — the only container with the PAT (`python -m robomp.proxy`); exposed only on the internal network.
+- **`gh-proxy`** — the only container with the PAT (`python -m robomp.proxy`); exposed only on the internal network. It pushes only to `<branch_prefix>/…` branches (`[pr_template]`, default `farm`), and to the release branch and tag only when `[release] enabled = true`.
 
-Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state. State lives in the `robomp_data` volume (`/data`).
+Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state, nor change the shared clone's git config or hooks. Agents run with `--no-extensions`: a pull request's own `.omp/extensions` never load. State lives in the `robomp_data` volume (`/data`).
 
 Target-repo toolchains are declared in `[toolchains]` and installed by `robomp provision`; no derived image is needed. Use the `:dev` image when native headers are required. Releases are published to GHCR by `.github/workflows/release.yml`; `docker-compose.dist.yml` consumes the published image, `docker-compose.yml` builds locally.
 

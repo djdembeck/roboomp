@@ -16,7 +16,6 @@ Inspects a landed fix commit directly against a local git clone (the shared
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 from collections import Counter
@@ -26,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from robomp.db import Database, RepoNoteRow
+from robomp.git_ops import git_env
 from robomp.repo_config import NotesConfig
 
 _GIT_TIMEOUT_SECONDS = 30.0
@@ -146,22 +146,13 @@ class FixDossier:
     trigger_reason: str | None
 
 
-def _git_env(repo_dir: Path) -> dict[str, str]:
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_CONFIG_COUNT"] = "1"
-    env["GIT_CONFIG_KEY_0"] = "safe.directory"
-    env["GIT_CONFIG_VALUE_0"] = str(repo_dir)
-    return env
-
-
 def _run_git(
     repo_dir: Path, args: Sequence[str], *, timeout: float = _GIT_TIMEOUT_SECONDS
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args],
         cwd=str(repo_dir),
-        env=_git_env(repo_dir),
+        env=git_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",

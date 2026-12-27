@@ -16,7 +16,6 @@ import base64
 import binascii
 import functools
 import logging
-import os
 import re
 import subprocess
 from collections.abc import AsyncIterator
@@ -33,6 +32,7 @@ from robomp.config import Settings
 from robomp.git_ops import (
     GitCommandError,
     HeadDriftError,
+    git_env,
     validate_fetch_ref,
 )
 from robomp.git_ops import (
@@ -55,7 +55,7 @@ from robomp.git_ops import (
 )
 from robomp.github_client import IMAGE_EXTENSIONS, REACTION_CONTENTS, REACTION_SUBJECTS, GitHubClient, GitHubError
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, verify
-from robomp.sandbox import _safe_directory_env, _slot_subprocess_kwargs
+from robomp.sandbox import pool_path
 from robomp.sandbox import workspace_key as compute_workspace_key
 from robomp.setup_wizard import webhook_url
 
@@ -223,7 +223,22 @@ def _require_review_comments(value: Any) -> list[dict[str, Any]]:
 
 def _pool_dir(cfg: Settings, repo: str) -> Path:
     _validate_repo_name(repo)
-    return Path(cfg.workspace_root) / "_pool" / repo.replace("/", "__")
+    return pool_path(Path(cfg.workspace_root), repo)
+
+
+def _require_bot_branch(cfg: Settings, repo: str, branch: str) -> None:
+    """Refuse a push outside `repo`'s bot branches, so a stolen HMAC key cannot reach `main`."""
+    prefix = cfg.for_repo(repo).pr_template.branch_prefix
+    if not branch.startswith(f"{prefix}/"):
+        log.warning("gh-proxy: refusing push outside the bot's branches", extra={"repo": repo, "branch": branch})
+        raise HTTPException(403, f"branch must start with '{prefix}/'")
+
+
+def _require_releases_enabled(cfg: Settings, repo: str) -> None:
+    """Refuse a release push, the one way to move a default branch, unless the manifest turned releases on."""
+    if not cfg.for_repo(repo).release.enabled:
+        log.warning("gh-proxy: refusing release push; releases are off", extra={"repo": repo})
+        raise HTTPException(403, "releases are not enabled for this repo")
 
 
 def _workspace_repo_dir(cfg: Settings, workspace_key: str) -> Path:
@@ -277,14 +292,6 @@ _ORIGIN_READ_TIMEOUT_SECONDS = 5.0
 _REMOTE_HELPER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*::")
 _FORBIDDEN_URL_BYTES_RE = re.compile(r"[\x00-\x1f\x7f]|%(?:00|0a|0d)", re.IGNORECASE)
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]+$")
-_GIT_PROBE_SCRUBBED_ENV_KEYS = (
-    "ROBOMP_GIT_HTTP_AUTH",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "GITHUB_WEBHOOK_SECRET",
-    "ROBOMP_REPLAY_TOKEN",
-    "ROBOMP_GH_PROXY_HMAC_KEY",
-)
 
 
 @dataclass(slots=True, frozen=True)
@@ -340,28 +347,17 @@ def _forge_url_for_repo(repo: str, forge_web_url: str = "https://github.com") ->
     return f"{_forge_origin(forge_web_url).web_url}/{repo}.git"
 
 
-def _git_probe_env(repo_dir: Path) -> dict[str, str]:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
-    for key in _GIT_PROBE_SCRUBBED_ENV_KEYS:
-        env.pop(key, None)
-    env.update(_safe_directory_env(repo_dir))
-    return env
-
-
-def _read_remote_urls(repo_dir: Path, slot_uid: int | None = None, *, push: bool = False) -> list[str]:
-    """Read every configured fetch URL or push URL for `origin` without contacting it."""
-    env = _git_probe_env(repo_dir)
-    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
+def _read_remote_urls(pool_dir: Path, *, push: bool = False) -> list[str]:
+    """Read every configured fetch URL or push URL for the pool's `origin` without contacting it."""
     selector = ["--push", "--all"] if push else ["--all"]
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_dir), "remote", "get-url", *selector, "origin"],
+            ["git", "-C", str(pool_dir), "remote", "get-url", *selector, "origin"],
             capture_output=True,
             text=True,
             check=False,
             timeout=_ORIGIN_READ_TIMEOUT_SECONDS,
-            env=env,
-            **slot_kwargs,
+            env=git_env(),
         )
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(504, "timeout reading origin url") from exc
@@ -369,13 +365,13 @@ def _read_remote_urls(repo_dir: Path, slot_uid: int | None = None, *, push: bool
         # `git remote get-url` writes nothing useful to stdout on failure; do
         # NOT echo stderr to the client (may leak local paths). The proxy log
         # already captured the failure.
-        log.warning("gh-proxy: failed to read origin url", extra={"repo_dir": str(repo_dir)})
-        raise HTTPException(400, "could not read origin url for worktree")
+        log.warning("gh-proxy: failed to read origin url", extra={"pool_dir": str(pool_dir)})
+        raise HTTPException(400, "could not read the pool's origin url")
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def _read_single_remote_url(repo_dir: Path, expected_repo: str, *, push: bool, slot_uid: int | None = None) -> str:
-    urls = list(dict.fromkeys(_read_remote_urls(repo_dir, slot_uid=slot_uid, push=push)))
+def _read_single_remote_url(pool_dir: Path, expected_repo: str, *, push: bool) -> str:
+    urls = list(dict.fromkeys(_read_remote_urls(pool_dir, push=push)))
     if len(urls) != 1:
         kind = "push" if push else "fetch"
         log.warning(
@@ -453,15 +449,14 @@ def _clone_remote_auth(
 
 
 def _origin_remote_auth(
-    repo_dir: Path,
+    pool_dir: Path,
     expected_repo: str,
     token: str,
     *,
     push: bool = False,
-    slot_uid: int | None = None,
     forge_web_url: str = "https://github.com",
 ) -> _RemoteAuth:
-    url = _read_single_remote_url(repo_dir, expected_repo, push=push, slot_uid=slot_uid)
+    url = _read_single_remote_url(pool_dir, expected_repo, push=push)
     try:
         return _remote_auth_for_url(url, expected_repo, token, forge_web_url)
     except HTTPException:
@@ -1250,22 +1245,24 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         expected_prefix = repo.replace("/", "__") + "__"
         if not workspace_key.startswith(expected_prefix):
             raise HTTPException(400, "workspace_key does not match repo")
+        pool_dir = _pool_dir(settings, repo)
+        _require_bot_branch(settings, repo, branch)
         repo_dir = _workspace_repo_dir(settings, workspace_key)
         if not repo_dir.is_dir():
             raise HTTPException(404, f"workspace not found: {workspace_key}")
         remote = await asyncio.to_thread(
             _origin_remote_auth,
-            repo_dir,
+            pool_dir,
             repo,
             _resolve_token(settings),
             push=True,
-            slot_uid=slot_uid,
             forge_web_url=forge_web_url,
         )
         try:
             result = await _run_git_op(
                 git_push,
                 repo_dir,
+                pool_dir=pool_dir,
                 branch=branch,
                 expected_head=expected_head,
                 token=remote.token,
@@ -1292,22 +1289,24 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         expected_prefix = repo.replace("/", "__") + "__"
         if not workspace_key.startswith(expected_prefix):
             raise HTTPException(400, "workspace_key does not match repo")
+        _require_releases_enabled(settings, repo)
+        pool_dir = _pool_dir(settings, repo)
         repo_dir = _workspace_repo_dir(settings, workspace_key)
         if not repo_dir.is_dir():
             raise HTTPException(404, f"workspace not found: {workspace_key}")
         remote = await asyncio.to_thread(
             _origin_remote_auth,
-            repo_dir,
+            pool_dir,
             repo,
             _resolve_token(settings),
             push=True,
-            slot_uid=slot_uid,
             forge_web_url=forge_web_url,
         )
         try:
             result = await _run_git_op(
                 git_push_release,
                 repo_dir,
+                pool_dir=pool_dir,
                 branch=branch,
                 tag=tag,
                 expected_head=expected_head,

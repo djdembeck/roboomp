@@ -33,7 +33,7 @@ from robomp.github_client import (
 from robomp.proxy.server import create_proxy_app
 from robomp.proxy_client import GitHubProxyClient, ProxyGitTransport
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, sign, verify
-from robomp.sandbox import workspace_key
+from robomp.sandbox import pool_path, workspace_key
 
 _HMAC = "test-hmac-key-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 _HMAC_BYTES = _HMAC.encode("utf-8")
@@ -104,7 +104,10 @@ def _stage_workspace(cfg: Settings, upstream: Path, repo: str, number: int, bran
     ws_dir = Path(cfg.workspace_root) / workspace_key(repo, number)
     ws_dir.mkdir(parents=True, exist_ok=True)
     repo_dir = ws_dir / "repo"
-    _git(["clone", str(upstream), str(repo_dir)], ws_dir)
+    pool_dir = pool_path(Path(cfg.workspace_root), repo)
+    pool_dir.parent.mkdir(parents=True, exist_ok=True)
+    _git(["clone", str(upstream), str(pool_dir)], ws_dir)
+    _git(["-C", str(pool_dir), "worktree", "add", "--detach", str(repo_dir), "origin/main"], ws_dir)
     _git(["-C", str(repo_dir), "config", "user.email", "t@t"], ws_dir)
     _git(["-C", str(repo_dir), "config", "user.name", "t"], ws_dir)
     _git(["-C", str(repo_dir), "checkout", "-b", branch], ws_dir)

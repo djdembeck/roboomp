@@ -42,28 +42,53 @@ _TOKEN_SAFE_CONFIG = [
     "protocol.ext.allow=never",
     "credential.helper=",
     "core.askPass=",
-    "core.hooksPath=/dev/null",
     "http.proxy=",
     "http.sslVerify=true",
     "http.extraHeader=",
 ]
-_GIT_SUBPROCESS_SCRUBBED_ENV_KEYS = (
+SECRET_ENV_KEYS: tuple[str, ...] = (
     AUTH_ENV_VAR,
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GITHUB_WEBHOOK_SECRET",
+    "ROBOMP_WEBHOOK_TOKEN",
     "ROBOMP_REPLAY_TOKEN",
     "ROBOMP_GH_PROXY_HMAC_KEY",
 )
+"""Secrets that no child process may inherit: agents, repo commands and git all run code a PR can influence."""
+
+# Repo config that makes git run a program during ordinary commands.
+_INERT_GIT_CONFIG = (("core.hooksPath", os.devnull), ("core.fsmonitor", "false"))
 
 
-def _git_subprocess_env() -> dict[str, str]:
+def drop_secret_env() -> None:
+    """Remove secrets from this process's environment once settings hold them, so no child can inherit them."""
+    for key in SECRET_ENV_KEYS:
+        os.environ.pop(key, None)
+
+
+def _scrubbed_git_env() -> dict[str, str]:
     env = dict(os.environ)
-    for key in _GIT_SUBPROCESS_SCRUBBED_ENV_KEYS:
+    for key in SECRET_ENV_KEYS:
         env.pop(key, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_ASKPASS"] = ""
     env["SSH_ASKPASS"] = ""
+    return env
+
+
+def git_env(safe_directory: Path | None = None) -> dict[str, str]:
+    """Environment for git run by the orchestrator itself: no secrets, no hooks, no fsmonitor.
+
+    `safe_directory` whitelists a repo owned by another uid. As root, run git
+    only in the clone pool: a worktree's config belongs to its slot, so git
+    runs there as that slot.
+    """
+    env = _scrubbed_git_env()
+    for key, value in _INERT_GIT_CONFIG:
+        _append_git_config(env, key, value)
+    if safe_directory is not None:
+        _append_safe_directory(env, safe_directory)
     return env
 
 
@@ -130,11 +155,15 @@ def _slot_subprocess_kwargs(slot_uid: int | None) -> dict[str, Any]:
     return {"user": slot_uid, "group": slot_uid, "extra_groups": [_SHARED_OMP_GID], "umask": 0o002}
 
 
-def _append_safe_directory(env: dict[str, str], repo_dir: Path) -> None:
+def _append_git_config(env: dict[str, str], key: str, value: str) -> None:
     count = int(env.get("GIT_CONFIG_COUNT", "0"))
-    env[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
-    env[f"GIT_CONFIG_VALUE_{count}"] = str(repo_dir)
+    env[f"GIT_CONFIG_KEY_{count}"] = key
+    env[f"GIT_CONFIG_VALUE_{count}"] = value
     env["GIT_CONFIG_COUNT"] = str(count + 1)
+
+
+def _append_safe_directory(env: dict[str, str], repo_dir: Path) -> None:
+    _append_git_config(env, "safe.directory", str(repo_dir))
 
 
 def _local_remote_safe_directory(remote_url: str, *, cwd: Path) -> Path | None:
@@ -226,7 +255,7 @@ def _run_git(
     (e.g. when probing for ref existence). Stdout/stderr are always
     credential-redacted before being returned.
     """
-    env = _git_subprocess_env()
+    env = _scrubbed_git_env()
     if user is not None and _AGENT_HOME.is_dir():
         env["HOME"] = str(_AGENT_HOME)
     if extra_env:
@@ -235,6 +264,8 @@ def _run_git(
         _append_safe_directory(env, safe_directory)
 
     cmd: list[str] = ["git", "-c", "protocol.ext.allow=never"]
+    for key, value in _INERT_GIT_CONFIG:
+        cmd.extend(["-c", f"{key}={value}"])
     if token:
         env[AUTH_ENV_VAR] = _basic_auth_header(token)
         if auth_url is not None:
@@ -498,7 +529,11 @@ def clone(
     auth_url: str | None = None,
     safe_directory: Path | None = None,
 ) -> None:
-    """Fresh `git clone --filter=blob:none` into `target`."""
+    """Fresh `git clone --filter=blob:none` into `target`.
+
+    The umask keeps the new pool's config out of the slots' reach before
+    `sandbox._share_git_metadata_with_slots` opens up what they need.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     args = [
         "clone",
@@ -509,7 +544,10 @@ def clone(
         clone_url,
         str(target),
     ]
-    _check(_run_git(args, cwd=None, token=token, auth_url=auth_url, safe_directory=safe_directory), ["git", *args])
+    _check(
+        _run_git(args, cwd=None, token=token, auth_url=auth_url, safe_directory=safe_directory, umask=0o027),
+        ["git", *args],
+    )
 
 
 def fetch_prune(
@@ -911,18 +949,65 @@ def inspect_dirty_state(
     return DirtyState(uncommitted=uncommitted, unpushed=unpushed, summary="\n\n".join(parts))
 
 
+def _verified_head(repo_dir: Path, expected_head: str | None, slot_uid: int | None) -> str:
+    """The worktree's HEAD, read as its slot; raises `HeadDriftError` unless it is `expected_head`."""
+    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
+    head = rev_parse_head(repo_dir, safe_directory=repo_dir if slot_kwargs else None, **slot_kwargs)
+    if expected_head and head != expected_head:
+        raise HeadDriftError(
+            ["git", "push"],
+            128,
+            "",
+            f"HEAD changed since preflight ({expected_head[:12]} → {head[:12]}); aborting push.",
+        )
+    return head
+
+
+def _push_from_pool(
+    pool_dir: Path,
+    options: list[str],
+    refspecs: list[str],
+    *,
+    token: str | None,
+    remote_url: str | None,
+    auth_url: str | None,
+) -> None:
+    """Run `git push` in the clone pool, never in a worktree.
+
+    A slot owns its worktree's `.git` file and with it the config git reads
+    there, which is enough to send the PAT to another host (`curloptResolve`
+    plus `sslCAInfo`). The pool's config is root-owned, and the pool holds
+    every worktree's commits.
+    """
+    if remote_url is None:
+        extra_env: dict[str, str] | None = None
+        origin = _run_git(["remote", "get-url", "origin"], cwd=pool_dir, token=None)
+        if origin.returncode == 0:
+            local_remote = _local_remote_safe_directory(origin.stdout, cwd=pool_dir)
+            if local_remote is not None:
+                extra_env = {}
+                _append_safe_directory(extra_env, local_remote)
+    else:
+        extra_env = _explicit_remote_env(remote_url, cwd=pool_dir)
+    args = ["push", *options, remote_url or "origin", *refspecs]
+    _check(
+        _run_git(args, cwd=pool_dir, token=token, auth_url=auth_url, extra_env=extra_env),
+        ["git", *args],
+    )
+
+
 def push(
     repo_dir: Path,
     *,
+    pool_dir: Path,
     branch: str,
     expected_head: str | None,
     token: str | None,
     remote_url: str | None = None,
     auth_url: str | None = None,
     slot_uid: int | None = None,
-    safe_directory: Path | None = None,
 ) -> PushResult:
-    """Push `HEAD` with a lease, optionally to an explicit remote URL.
+    """Push the `HEAD` of worktree `repo_dir` from its clone pool with a lease, optionally to an explicit URL.
 
     The lease is pinned to whatever SHA the local `refs/remotes/origin/<branch>`
     currently records — i.e. what the workspace last fetched. The push only
@@ -944,76 +1029,26 @@ def push(
     the push is aborted with `HeadDriftError`. This is a separate concern from
     `--force-with-lease`, which compares against the remote ref.
     """
-    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
-    git_safe_directory = safe_directory
-    if git_safe_directory is None and slot_kwargs:
-        git_safe_directory = repo_dir
-
-    head = rev_parse_head(repo_dir, safe_directory=git_safe_directory, **slot_kwargs)
-    if expected_head and head != expected_head:
-        raise HeadDriftError(
-            ["git", "push"],
-            128,
-            "",
-            f"HEAD changed since preflight ({expected_head[:12]} → {head[:12]}); aborting push.",
-        )
+    head = _verified_head(repo_dir, expected_head, slot_uid)
     # Probe the local remote-tracking ref. Missing → first push; we pin the
     # lease to the empty value so the push only succeeds if origin still has
     # no `<branch>`. Present → pin to that SHA.
     probe = _run_git(
         ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
-        cwd=repo_dir,
+        cwd=pool_dir,
         token=None,
-        safe_directory=git_safe_directory,
-        **slot_kwargs,
     )
     expected_remote = probe.stdout.strip() if probe.returncode == 0 else ""
-    if remote_url is None:
-        push_extra_env: dict[str, str] | None = None
-        origin = _run_git(
-            ["remote", "get-url", "origin"], cwd=repo_dir, token=None, safe_directory=git_safe_directory, **slot_kwargs
-        )
-        if origin.returncode == 0:
-            local_remote = _local_remote_safe_directory(origin.stdout, cwd=repo_dir)
-            if local_remote is not None:
-                push_extra_env = {}
-                _append_safe_directory(push_extra_env, local_remote)
-        destination = "origin"
-        refspec = branch
-        set_upstream = True
-    else:
-        push_extra_env = _explicit_remote_env(remote_url, cwd=repo_dir)
-        destination = remote_url
-        refspec = f"HEAD:refs/heads/{branch}"
-        set_upstream = False
-    lease = f"--force-with-lease=refs/heads/{branch}:{expected_remote}"
-    args = ["push"]
-    if token:
-        args.append("--no-verify")
-    args.append(lease)
-    if set_upstream:
-        args.append("--set-upstream")
-    args.extend([destination, refspec])
-    _check(
-        _run_git(
-            args,
-            cwd=repo_dir,
-            token=token,
-            auth_url=auth_url,
-            extra_env=push_extra_env,
-            safe_directory=git_safe_directory,
-            **slot_kwargs,
-        ),
-        ["git", *args],
+    _push_from_pool(
+        pool_dir,
+        [f"--force-with-lease=refs/heads/{branch}:{expected_remote}"],
+        [f"{head}:refs/heads/{branch}"],
+        token=token,
+        remote_url=remote_url,
+        auth_url=auth_url,
     )
     if remote_url is not None:
-        update = _run_git(
-            ["update-ref", f"refs/remotes/origin/{branch}", head],
-            cwd=repo_dir,
-            token=None,
-            safe_directory=git_safe_directory,
-            **slot_kwargs,
-        )
+        update = _run_git(["update-ref", f"refs/remotes/origin/{branch}", head], cwd=pool_dir, token=None)
         if update.returncode != 0:
             log.warning(
                 "failed to refresh remote-tracking ref after explicit-url push",
@@ -1025,6 +1060,7 @@ def push(
 def push_release(
     repo_dir: Path,
     *,
+    pool_dir: Path,
     branch: str,
     tag: str,
     expected_head: str,
@@ -1032,74 +1068,33 @@ def push_release(
     remote_url: str | None = None,
     auth_url: str | None = None,
     slot_uid: int | None = None,
-    safe_directory: Path | None = None,
 ) -> PushResult:
     """Atomically push a release branch and force its tag to the same commit."""
-    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
-    git_safe_directory = safe_directory
-    if git_safe_directory is None and slot_kwargs:
-        git_safe_directory = repo_dir
-    head = rev_parse_head(repo_dir, safe_directory=git_safe_directory, **slot_kwargs)
-    if head != expected_head:
-        raise HeadDriftError(
-            ["git", "push"],
-            128,
-            "",
-            f"HEAD changed since preflight ({expected_head[:12]} → {head[:12]}); aborting push.",
-        )
-    if remote_url is None:
-        push_extra_env: dict[str, str] | None = None
-        origin = _run_git(
-            ["remote", "get-url", "origin"],
-            cwd=repo_dir,
-            token=None,
-            safe_directory=git_safe_directory,
-            **slot_kwargs,
-        )
-        if origin.returncode == 0:
-            local_remote = _local_remote_safe_directory(origin.stdout, cwd=repo_dir)
-            if local_remote is not None:
-                push_extra_env = {}
-                _append_safe_directory(push_extra_env, local_remote)
-        destination = "origin"
-    else:
-        push_extra_env = _explicit_remote_env(remote_url, cwd=repo_dir)
-        destination = remote_url
-    args = ["push", "--atomic"]
-    if token:
-        args.append("--no-verify")
-    args.extend(
-        [
-            destination,
-            f"refs/heads/{branch}:refs/heads/{branch}",
-            f"+{expected_head}:refs/tags/{tag}",
-        ]
-    )
-    _check(
-        _run_git(
-            args,
-            cwd=repo_dir,
-            token=token,
-            auth_url=auth_url,
-            extra_env=push_extra_env,
-            safe_directory=git_safe_directory,
-            **slot_kwargs,
-        ),
-        ["git", *args],
+    head = _verified_head(repo_dir, expected_head, slot_uid)
+    _push_from_pool(
+        pool_dir,
+        ["--atomic"],
+        [f"{head}:refs/heads/{branch}", f"+{head}:refs/tags/{tag}"],
+        token=token,
+        remote_url=remote_url,
+        auth_url=auth_url,
     )
     return PushResult(head=head, branch=branch)
 
 
 __all__ = [
     "AUTH_ENV_VAR",
+    "SECRET_ENV_KEYS",
     "DirtyState",
     "GitCommandError",
     "HeadDriftError",
     "PushResult",
     "clone",
+    "drop_secret_env",
     "fetch_pr_head",
     "fetch_prune",
     "fetch_ref",
+    "git_env",
     "inspect_dirty_state",
     "push",
     "push_release",

@@ -44,7 +44,7 @@ from robomp.repo_config import (
     TriageConfig,
     WorkspaceConfig,
 )
-from robomp.sandbox import LocalGitTransport, Workspace
+from robomp.sandbox import LocalGitTransport, Workspace, pool_path
 
 # A JS/bun-style toolchain: autofix (mutating), typecheck, and a suite that only
 # gates PR creation. Each is skipped when `package.json` lacks the script.
@@ -428,7 +428,7 @@ def _build_spec(*, build_on_miss: bool) -> ArtifactCacheSpec:
 def _artifact_build_bindings(
     db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spec: ArtifactCacheSpec
 ) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread, ArtifactCache]:
-    monkeypatch.setattr(host_tools, "artifact_compute_key", lambda _repo_dir, _spec: "k1")
+    monkeypatch.setattr(host_tools, "artifact_compute_key", lambda _repo_dir, _spec, *, slot_uid: "k1")
     bindings, loop, thread = _bindings(
         db,
         tmp_path,
@@ -3138,7 +3138,9 @@ def test_classify_issue_renames_branch_when_slug_provided(db: Database, tmp_path
         ),
     )
     # The stub workspace's initial branch matches `_stub_workspace`.
-    _init_git_repo(bindings.workspace.repo_dir, bindings.workspace.branch)
+    pool = bindings.workspace.pool_dir
+    _init_git_repo(pool, "main")
+    _release_git("worktree", "add", "-b", bindings.workspace.branch, str(bindings.workspace.repo_dir), cwd=pool)
     try:
         tool = next(x for x in build(bindings) if x.name == "classify_issue")
         result = tool.execute(
@@ -5826,7 +5828,11 @@ def _release_bindings(
     root = tmp_path / "release-workspace"
     root.mkdir()
     repo_dir = root / "repo"
-    _release_git("clone", "--branch", "main", str(bare), str(repo_dir))
+    pool = pool_path(tmp_path, "octo/widget")
+    pool.parent.mkdir()
+    _release_git("clone", "--branch", "main", str(bare), str(pool))
+    _release_git("checkout", "--detach", cwd=pool)
+    _release_git("worktree", "add", str(repo_dir), "main", cwd=pool)
     _release_git("config", "user.name", "robomp-bot", cwd=repo_dir)
     _release_git("config", "user.email", "robomp-bot@example.invalid", cwd=repo_dir)
     if create_fix:

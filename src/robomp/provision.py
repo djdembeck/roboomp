@@ -39,6 +39,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from robomp.git_ops import SECRET_ENV_KEYS
 from robomp.repo_config import GatewayConfig, ToolchainConfig
 
 if TYPE_CHECKING:
@@ -565,7 +566,8 @@ def provision_all(
     `dry_run` reports what would be provisioned without touching disk or
     running installers.
     """
-    env = os.environ if environ is None else environ
+    inherited = os.environ if environ is None else environ
+    env = {key: value for key, value in inherited.items() if key not in SECRET_ENV_KEYS}
     manifests = settings.manifests
     gateway = settings.gateway
 

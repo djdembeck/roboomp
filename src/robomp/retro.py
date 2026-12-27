@@ -38,6 +38,7 @@ from robomp.blame import (
 )
 from robomp.config import Settings
 from robomp.db import Database, RepoNoteRow
+from robomp.git_ops import git_env
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, RepoInfo
 from robomp.notes import (
@@ -285,6 +286,7 @@ class OmpRetroSynthesizer:
             add = subprocess.run(
                 ["git", "worktree", "add", "--detach", "--force", str(worktree_dir), dossier.fix_sha],
                 cwd=str(repo_dir),
+                env=git_env(),
                 capture_output=True,
                 text=True,
                 timeout=30.0,
@@ -312,6 +314,7 @@ class OmpRetroSynthesizer:
                 thinking=chosen_thinking if chosen_thinking != "off" else None,
                 append_system_prompt=system_prompt,
                 custom_tools=(verdict_tool,),
+                extra_args=("--no-extensions",),
                 request_timeout=min(self._settings.request_timeout_seconds, notes_config.task_timeout_seconds),
                 startup_timeout=60.0,
                 max_event_history=self._settings.max_event_history,
@@ -327,6 +330,7 @@ class OmpRetroSynthesizer:
                 subprocess.run(
                     ["git", "worktree", "remove", "--force", str(worktree_dir)],
                     cwd=str(repo_dir),
+                    env=git_env(),
                     capture_output=True,
                     timeout=30.0,
                     check=False,

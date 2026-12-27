@@ -162,7 +162,7 @@ def _commit(work: Path, name: str, content: str) -> str:
 def test_push_release_lands_branch_and_tag_atomically(tmp_path: Path) -> None:
     origin, work, _ = _release_repos(tmp_path)
     head = _commit(work, "fix.txt", "1.2.3\n")
-    result = push_release(work, branch="main", tag="v1.2.3", expected_head=head, token=None)
+    result = push_release(work, pool_dir=work, branch="main", tag="v1.2.3", expected_head=head, token=None)
     assert result.head == head
     assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/heads/main") == head
     assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/tags/v1.2.3") == head
@@ -172,7 +172,7 @@ def test_push_release_forces_existing_tag_to_new_head(tmp_path: Path) -> None:
     origin, work, old_head = _release_repos(tmp_path)
     _git(work, "push", "origin", f"{old_head}:refs/tags/v1.2.3")
     head = _commit(work, "fix.txt", "1.2.3\n")
-    push_release(work, branch="main", tag="v1.2.3", expected_head=head, token=None)
+    push_release(work, pool_dir=work, branch="main", tag="v1.2.3", expected_head=head, token=None)
     assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/tags/v1.2.3") == head
 
 
@@ -187,7 +187,7 @@ def test_push_release_rejects_non_fast_forward_without_moving_tag(tmp_path: Path
     _git(other, "push", "origin", "main")
 
     with pytest.raises(GitCommandError):
-        push_release(work, branch="main", tag="v1.2.3", expected_head=local_head, token=None)
+        push_release(work, pool_dir=work, branch="main", tag="v1.2.3", expected_head=local_head, token=None)
     assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/heads/main") == remote_head
     assert _git(tmp_path, "--git-dir", str(origin), "rev-parse", "refs/tags/v1.2.3") == old_head
 

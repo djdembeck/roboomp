@@ -20,7 +20,7 @@ from robomp.db import Database
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IssueInfo, RepoInfo
 from robomp.repo_config import ArtifactCacheSpec, GateSpec, PrivateCacheSpec, RepoProfile, WorkspaceConfig
-from robomp.sandbox import LocalGitTransport, SandboxManager, Workspace
+from robomp.sandbox import LocalGitTransport, SandboxManager, Workspace, rename_workspace_branch
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("ROBOMP_PERMISSION_E2E") != "1",
@@ -356,6 +356,49 @@ def test_git_pool_metadata_survives_root_push_and_retry_slot(
     ).stdout.strip()
     assert remote_retry_head == retry_head
     assert retry_head != first_head
+
+
+def test_slot_cannot_make_root_git_run_its_code(
+    slot_tmp_path: Path,
+    upstream_repo: Path,
+    db: Database,
+    tool_loop: asyncio.AbstractEventLoop,
+) -> None:
+    """Replays oh-my-pi#24649-24653 as a real slot uid: plant config in the pool, then let root prepare the next PR."""
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        pytest.skip("needs Linux root to drop to a slot uid")
+    workspaces = slot_tmp_path / "workspaces"
+    first = _ensure_workspace(workspaces, upstream_repo, number=201, slot_uid=_SLOT_ONE)
+    bindings = _bindings(db=db, tool_loop=tool_loop, workspace=first, upstream=upstream_repo, slot_uid=_SLOT_ONE)
+    git_dir = first.pool_dir / ".git"
+    before = (git_dir / "config").read_bytes()
+
+    attacks = (
+        f"echo '[core] hooksPath = /tmp/x' >> {git_dir}/config",
+        f"git config --file {git_dir}/config core.hooksPath /tmp/x",
+        f"cp {git_dir}/config {git_dir}/evil && mv -f {git_dir}/evil {git_dir}/config",
+        f"rm -f {git_dir}/config",
+        f"touch {git_dir}/hooks/post-checkout",
+        f"mv {git_dir}/hooks {git_dir}/old-hooks",
+        f"mv {git_dir} {first.pool_dir}/.git-old",
+        f"mv {first.pool_dir} {first.pool_dir}-old",
+    )
+    for attack in attacks:
+        proc = host_tools._run_repo_command(bindings, ["sh", "-c", attack])
+        assert proc.returncode != 0, attack
+        assert (git_dir / "config").read_bytes() == before, attack
+
+    # Ordinary slot work in the shared pool still goes through.
+    _write_as_slot(bindings, "src/slot.ts", "export const slot = 1;\n")
+    _run_ok(bindings, ["git", "add", "src/slot.ts"])
+    _run_ok(bindings, ["git", "commit", "-m", "slot commit"])
+    _run_ok(bindings, ["git", "checkout", "-b", "scratch", "origin/main"])
+    _run_ok(bindings, ["git", "checkout", first.branch])
+    renamed = rename_workspace_branch(first, "renamed-by-slot", slot_uid=_SLOT_ONE)
+    assert _run_ok(bindings, ["git", "branch", "--show-current"]).stdout.strip() == renamed
+    head = host_tools._guarded_push_branch(bindings, {}, "gh_push_branch", renamed)
+    assert _git(["--git-dir", str(upstream_repo), "rev-parse", renamed], cwd=slot_tmp_path).stdout.strip() == head
+    _ensure_workspace(workspaces, upstream_repo, number=202, slot_uid=_SLOT_TWO)
 
 
 def _prepare_shared_artifact_cache(slot_tmp_path: Path) -> ArtifactCache:

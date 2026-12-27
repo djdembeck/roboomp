@@ -8,6 +8,7 @@ import click
 import uvicorn
 
 from robomp.config import Settings, load_proxy_settings
+from robomp.git_ops import drop_secret_env
 from robomp.logging_config import configure_logging
 from robomp.proxy.server import create_proxy_app
 
@@ -36,6 +37,7 @@ def main() -> None:
 def serve() -> None:
     """Run the HMAC-authenticated GitHub proxy."""
     cfg = _settings_or_die()
+    drop_secret_env()
     configure_logging(cfg.log_dir)
     cfg.ensure_paths()
     # `load_proxy_settings` already rejects blank values, but stay defensive

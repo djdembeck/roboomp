@@ -74,8 +74,23 @@ share_with_slots() {
     find "$@" -type f ! -perm /111 -exec chmod 0660 {} +
 }
 
+# Root runs git in the clone pools, and git executes programs its config names,
+# so slots may read each pool's config, hooks and info but never replace them.
+# Matches _share_git_metadata_with_slots in src/robomp/sandbox.py.
+seal_pools() {
+    chmod g-w "$WORKSPACE_ROOT/_pool"
+    find "$WORKSPACE_ROOT/_pool" -mindepth 2 -maxdepth 2 -type d -name .git | while IFS= read -r git_dir; do
+        chmod g-w "$(dirname "$git_dir")"
+        chmod +t "$git_dir"
+        for sealed in config index hooks info; do
+            [ ! -e "$git_dir/$sealed" ] || chmod -R g-w "$git_dir/$sealed"
+        done
+    done
+}
+
 mkdir -p "$WORKSPACE_ROOT/_pool" "$LOG_DIR"
 share_with_slots "$WORKSPACE_ROOT/_pool"
+seal_pools
 chmod 0700 "$LOG_DIR"
 
 # Artifact cache: orchestrator-only store of verified build outputs; slots
