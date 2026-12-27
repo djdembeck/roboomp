@@ -285,7 +285,7 @@ async def test_notify_merged_pr_respects_opt_in_and_slot_pool(
     slot_pool.release(reacquired)
 
 
-def test_default_retro_slot_uid_skips_busy_slots_and_fails_when_all_busy(
+def test_idle_slot_uid_skips_busy_slots_and_fails_when_all_busy(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(settings, "slot_isolation", "enabled")
@@ -294,12 +294,12 @@ def test_default_retro_slot_uid_skips_busy_slots_and_fails_when_all_busy(
 
     # When the highest light slot is busy, picks the next idle light slot.
     monkeypatch.setattr(retro_module, "_slot_pids", lambda uid: (999,) if uid == highest_light else ())
-    assert retro_module._default_retro_slot_uid(settings) == second_light
+    assert retro_module.idle_slot_uid(settings) == second_light
 
     # When every slot has live processes, refuses instead of colliding with a live agent.
     monkeypatch.setattr(retro_module, "_slot_pids", lambda _uid: (999,))
     with pytest.raises(RuntimeError, match="all slot UIDs currently have active processes"):
-        retro_module._default_retro_slot_uid(settings)
+        retro_module.idle_slot_uid(settings)
 
 
 def test_omp_retro_synthesizer_runs_toolless_in_empty_slot_dir(

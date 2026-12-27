@@ -234,7 +234,8 @@ async def test_triage_issue_reopen_tears_down_finalized_workspace(db, settings, 
     """Re-triage of a finalized (reopened) issue must clear the stale workspace first.
 
     The prior branch was merged/deleted when the issue finalized, so a reopen has
-    to branch afresh — mirroring the maintainer directive-reopen teardown.
+    to branch afresh — mirroring the maintainer directive-reopen teardown. That
+    still holds when the first attempt fails and the event is retried.
     """
 
     async def _resolve_repo_and_issue(_github, _payload):
@@ -259,15 +260,19 @@ async def test_triage_issue_reopen_tears_down_finalized_workspace(db, settings, 
     monkeypatch.setattr(tasks, "_resolve_repo_and_issue", _resolve_repo_and_issue)
 
     # The bot previously finalized this issue: a stale row + workspace exist.
-    db.upsert_issue(key="octo/widget#1", repo="octo/widget", number=1, state="closed")
+    db.upsert_issue(key="octo/widget#1", repo="octo/widget", number=1, state="closed", branch="farm/x/merged")
 
     calls: list[str] = []
+    branches: list[str | None] = []
 
     def _remove(**_kwargs):
         calls.append("remove")
 
-    def _ensure(**_kwargs):
+    def _ensure(**kwargs):
         calls.append("ensure")
+        branches.append(kwargs["recorded_branch"])
+        if len(branches) == 1:
+            raise OSError("no space left on device")
         return SimpleNamespace(branch="farm/x/y", session_dir=str(tmp_path / "sess"))
 
     async def _fail_closing(*_a, **_k):
@@ -281,18 +286,24 @@ async def test_triage_issue_reopen_tears_down_finalized_workspace(db, settings, 
 
     monkeypatch.setattr(tasks, "run_task", _noop_run_task)
 
-    await tasks.triage_issue(
-        settings=settings,
-        db=db,
-        github=github,
-        sandbox=sandbox,
-        git_transport=SimpleNamespace(),
-        payload={},
-        delivery_id="d1",
-    )
+    async def _triage():
+        await tasks.triage_issue(
+            settings=settings,
+            db=db,
+            github=github,
+            sandbox=sandbox,
+            git_transport=SimpleNamespace(),
+            payload={},
+            delivery_id="d1",
+        )
+
+    with pytest.raises(OSError, match="no space left"):
+        await _triage()
+    await _triage()
 
     # Teardown must precede re-provisioning, and the row resets to a live state.
-    assert calls == ["remove", "ensure"]
+    assert calls == ["remove", "ensure", "ensure"]
+    assert branches == [None, None]
     row = db.get_issue("octo/widget#1")
     assert row is not None
     assert row.state == "reproducing"

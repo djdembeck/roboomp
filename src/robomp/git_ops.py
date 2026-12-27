@@ -19,9 +19,10 @@ import logging
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,9 @@ _TOKEN_SAFE_CONFIG = [
     "http.proxy=",
     "http.sslVerify=true",
     "http.extraHeader=",
+    "http.followRedirects=false",
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
 ]
 SECRET_ENV_KEYS: tuple[str, ...] = (
     AUTH_ENV_VAR,
@@ -404,26 +408,34 @@ def clone(
     each of them download old file versions one by one, without credentials.
 
     Checkouts borrow the pool's objects, also ones no pool ref reaches any
-    more, so its garbage collection never deletes any.
+    more, so its garbage collection never deletes any; it packs those apart.
+
+    `target` only appears once the clone is complete. What an interrupted one
+    leaves behind is thrown away by the next.
     """
-    target.mkdir(parents=True, exist_ok=True)
-    if identity := pool_identity(target):
-        os.chown(target, identity["user"], identity["group"])
-        target.chmod(0o2750)
+    staging = target.with_name(f".{target.name}.new")
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(mode=0o700, parents=True)
+    if identity := pool_identity(staging):
+        os.chown(staging, identity["user"], identity["group"])
+        staging.chmod(0o2750)
     args = [
         "clone",
         "-c",
         "gc.pruneExpire=never",
+        "-c",
+        "gc.cruftPacks=true",
         "--no-tags",
         "--branch",
         default_branch,
         clone_url,
-        str(target),
+        str(staging),
     ]
     _check(
-        _run_pool_git(args, target, cwd=target.parent, token=token, auth_url=auth_url, timeout=CLONE_TIMEOUT_SECONDS),
+        _run_pool_git(args, staging, cwd=target.parent, token=token, auth_url=auth_url, timeout=CLONE_TIMEOUT_SECONDS),
         ["git", *args],
     )
+    staging.rename(target)
 
 
 def fetch_prune(
@@ -745,22 +757,13 @@ def _import_commits(repo_dir: Path, pool_dir: Path, head: str, slot_uid: int | N
                 raise GitCommandError(cmd, proc.returncode, "", redact_credentials(proc.stderr))
 
 
-def _record_push(repo_dir: Path, pool_dir: Path, branch: str, head: str, slot_uid: int | None) -> None:
-    """Point `origin/<branch>` at the pushed commit, in the pool and in the checkout."""
-    args = ["update-ref", f"refs/remotes/origin/{branch}", head]
-    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
-    for where, proc in (
-        (pool_dir, _run_pool_git(args, pool_dir)),
-        (
-            repo_dir,
-            _run_git(args, cwd=repo_dir, token=None, safe_directory=repo_dir if slot_kwargs else None, **slot_kwargs),
-        ),
-    ):
-        if proc.returncode != 0:
-            log.warning(
-                "failed to refresh remote-tracking ref after push",
-                extra={"repo_dir": str(where), "branch": branch, "stderr": proc.stderr[:500]},
-            )
+def _track_push(git: Callable[[list[str]], subprocess.CompletedProcess[str]], branch: str, head: str) -> None:
+    """Point `origin/<branch>` at the pushed commit. The push itself stands, so a failure is only logged."""
+    proc = git(["update-ref", f"refs/remotes/origin/{branch}", head])
+    if proc.returncode != 0:
+        log.warning(
+            "failed to refresh remote-tracking ref after push", extra={"branch": branch, "stderr": proc.stderr[:500]}
+        )
 
 
 def _push_from_pool(
@@ -794,6 +797,107 @@ def _push_from_pool(
     )
 
 
+@dataclass(slots=True, frozen=True)
+class StagedPush:
+    """A checkout's `HEAD` once the clone pool holds it: all a push needs, without the checkout."""
+
+    head: str
+    lease: str
+    """The tip of origin's branch as the checkout last saw it; empty if there was none."""
+
+
+def stage_push(
+    repo_dir: Path,
+    *,
+    pool_dir: Path,
+    branch: str,
+    expected_head: str | None,
+    slot_uid: int | None = None,
+) -> StagedPush:
+    """Copy the `HEAD` of checkout `repo_dir` into its clone pool, ready to be pushed from there.
+
+    This runs git in the checkout, and a repository's own config can make git
+    execute commands. It belongs where that slot's processes run anyway, never
+    beside the forge token.
+
+    Raises `HeadDriftError` when `expected_head` is given and `HEAD` is
+    another commit: one raced in after the orchestrator's preflight.
+    """
+    head = _verified_head(repo_dir, expected_head, slot_uid)
+    _import_commits(repo_dir, pool_dir, head, slot_uid)
+    # The checkout's ref, not the pool's: other tasks refresh that one, which
+    # would vouch for commits this checkout never saw.
+    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
+    seen = _run_git(
+        ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
+        cwd=repo_dir,
+        token=None,
+        safe_directory=repo_dir if slot_kwargs else None,
+        **slot_kwargs,
+    )
+    return StagedPush(head=head, lease=seen.stdout.strip() if seen.returncode == 0 else "")
+
+
+def push_staged(
+    pool_dir: Path,
+    branch: str,
+    staged: StagedPush,
+    *,
+    token: str | None,
+    remote_url: str | None = None,
+    auth_url: str | None = None,
+) -> None:
+    """Push a staged commit from the pool to `branch`, optionally to an explicit URL.
+
+    It only succeeds while origin's branch is still `staged.lease` (empty: does
+    not exist). The bot may rewrite its own history, for example to fix a
+    commit's author, but never replaces commits its checkout did not see.
+    """
+    _push_from_pool(
+        pool_dir,
+        [f"--force-with-lease=refs/heads/{branch}:{staged.lease}"],
+        [f"{staged.head}:refs/heads/{branch}"],
+        token=token,
+        remote_url=remote_url,
+        auth_url=auth_url,
+    )
+    _track_push(lambda args: _run_pool_git(args, pool_dir), branch, staged.head)
+
+
+def push_release_staged(
+    pool_dir: Path,
+    branch: str,
+    tag: str,
+    staged: StagedPush,
+    *,
+    token: str | None,
+    remote_url: str | None = None,
+    auth_url: str | None = None,
+) -> None:
+    """Atomically fast-forward a release branch to a staged commit and force its tag there."""
+    _push_from_pool(
+        pool_dir,
+        ["--atomic"],
+        [f"{staged.head}:refs/heads/{branch}", f"+{staged.head}:refs/tags/{tag}"],
+        token=token,
+        remote_url=remote_url,
+        auth_url=auth_url,
+    )
+    _track_push(lambda args: _run_pool_git(args, pool_dir), branch, staged.head)
+
+
+def record_push(repo_dir: Path, branch: str, head: str, slot_uid: int | None = None) -> PushResult:
+    """Tell the checkout that origin's `branch` is at `head` now, which is the lease of its next push."""
+    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
+    safe_directory = repo_dir if slot_kwargs else None
+    _track_push(
+        lambda args: _run_git(args, cwd=repo_dir, token=None, safe_directory=safe_directory, **slot_kwargs),
+        branch,
+        head,
+    )
+    return PushResult(head=head, branch=branch)
+
+
 def push(
     repo_dir: Path,
     *,
@@ -801,57 +905,12 @@ def push(
     branch: str,
     expected_head: str | None,
     token: str | None,
-    remote_url: str | None = None,
-    auth_url: str | None = None,
     slot_uid: int | None = None,
 ) -> PushResult:
-    """Push the `HEAD` of checkout `repo_dir` from its clone pool with a lease, optionally to an explicit URL.
-
-    The lease is pinned to whatever SHA the local `refs/remotes/origin/<branch>`
-    currently records — i.e. what the workspace last fetched. The push only
-    succeeds if origin's `<branch>` still matches that SHA, so a parallel
-    writer to the same ref (between our last fetch and this push) is detected
-    and refused even when the push is a fast-forward of HEAD. For a brand-new
-    branch the local remote-tracking ref is absent, so the lease expects "no
-    ref on origin" (empty expected value).
-
-    `--force-with-lease` (vs plain `--force`) lets us recover from local
-    history rewrites (e.g. the agent doing `git commit --amend --reset-author
-    --no-edit` to fix author identity) while still refusing the push if origin
-    has moved since our last fetch — i.e. it never clobbers work the bot
-    didn't see.
-
-    When `expected_head` is supplied, this verifies the *local* HEAD matches
-    before pushing — anything else means an unexpected commit raced in inside
-    our own worktree between the orchestrator's preflight and this call, and
-    the push is aborted with `HeadDriftError`. This is a separate concern from
-    `--force-with-lease`, which compares against the remote ref.
-    """
-    head = _verified_head(repo_dir, expected_head, slot_uid)
-    _import_commits(repo_dir, pool_dir, head, slot_uid)
-    # Probe the checkout's remote-tracking ref: other tasks refresh the pool's,
-    # which would vouch for commits this one never saw. Missing → first push; we pin the
-    # lease to the empty value so the push only succeeds if origin still has
-    # no `<branch>`. Present → pin to that SHA.
-    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
-    probe = _run_git(
-        ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
-        cwd=repo_dir,
-        token=None,
-        safe_directory=repo_dir if slot_kwargs else None,
-        **slot_kwargs,
-    )
-    expected_remote = probe.stdout.strip() if probe.returncode == 0 else ""
-    _push_from_pool(
-        pool_dir,
-        [f"--force-with-lease=refs/heads/{branch}:{expected_remote}"],
-        [f"{head}:refs/heads/{branch}"],
-        token=token,
-        remote_url=remote_url,
-        auth_url=auth_url,
-    )
-    _record_push(repo_dir, pool_dir, branch, head, slot_uid)
-    return PushResult(head=head, branch=branch)
+    """Stage, push and record the `HEAD` of a checkout, for deploys without a separate proxy."""
+    staged = stage_push(repo_dir, pool_dir=pool_dir, branch=branch, expected_head=expected_head, slot_uid=slot_uid)
+    push_staged(pool_dir, branch, staged, token=token)
+    return record_push(repo_dir, branch, staged.head, slot_uid)
 
 
 def push_release(
@@ -862,23 +921,12 @@ def push_release(
     tag: str,
     expected_head: str,
     token: str | None,
-    remote_url: str | None = None,
-    auth_url: str | None = None,
     slot_uid: int | None = None,
 ) -> PushResult:
-    """Atomically push a release branch and force its tag to the same commit."""
-    head = _verified_head(repo_dir, expected_head, slot_uid)
-    _import_commits(repo_dir, pool_dir, head, slot_uid)
-    _push_from_pool(
-        pool_dir,
-        ["--atomic"],
-        [f"{head}:refs/heads/{branch}", f"+{head}:refs/tags/{tag}"],
-        token=token,
-        remote_url=remote_url,
-        auth_url=auth_url,
-    )
-    _record_push(repo_dir, pool_dir, branch, head, slot_uid)
-    return PushResult(head=head, branch=branch)
+    """Stage, push and record a release: its branch and its tag move to the same commit."""
+    staged = stage_push(repo_dir, pool_dir=pool_dir, branch=branch, expected_head=expected_head, slot_uid=slot_uid)
+    push_release_staged(pool_dir, branch, tag, staged, token=token)
+    return record_push(repo_dir, branch, staged.head, slot_uid)
 
 
 __all__ = [

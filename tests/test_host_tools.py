@@ -900,7 +900,6 @@ def test_guarded_push_branch_rev_parse_runs_via_repo_command_and_passes_slot_uid
     assert transport.calls == [
         {
             "repo": "octo/widget",
-            "workspace_key": "octo__widget__42",
             "repo_dir": bindings.workspace.repo_dir,
             "branch": bindings.workspace.branch,
             "expected_head": "abc123",
@@ -5741,7 +5740,6 @@ class _RecordingReleaseTransport(LocalGitTransport):
         self,
         *,
         repo: str,
-        workspace_key: str,
         repo_dir: Path,
         branch: str,
         tag: str,
@@ -5751,7 +5749,6 @@ class _RecordingReleaseTransport(LocalGitTransport):
         self.calls.append(
             {
                 "repo": repo,
-                "workspace_key": workspace_key,
                 "repo_dir": repo_dir,
                 "branch": branch,
                 "tag": tag,
@@ -5761,7 +5758,6 @@ class _RecordingReleaseTransport(LocalGitTransport):
         )
         return super().push_release(
             repo=repo,
-            workspace_key=workspace_key,
             repo_dir=repo_dir,
             branch=branch,
             tag=tag,
@@ -5987,7 +5983,7 @@ def test_release_retag_atomically_publishes_and_awaits_ci(db: Database, tmp_path
 
     assert result == {"pushed": new_head, "tag": "v1.2.3", "round": 1}
     assert len(transport.calls) == 1
-    assert transport.calls[0]["workspace_key"] == "octo__widget__release"
+    assert transport.calls[0]["repo_dir"] == bindings.workspace.repo_dir
     row = db.get_release("octo/widget#v1.2.3")
     assert row is not None
     assert row.state == "awaiting_ci"

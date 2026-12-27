@@ -52,10 +52,10 @@ import platform
 import re
 import secrets
 import shutil
-import signal
 import stat
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -256,7 +256,6 @@ class GitTransport(Protocol):
         self,
         *,
         repo: str,
-        workspace_key: str,
         repo_dir: Path,
         branch: str,
         expected_head: str,
@@ -269,7 +268,6 @@ class GitTransport(Protocol):
         self,
         *,
         repo: str,
-        workspace_key: str,
         repo_dir: Path,
         branch: str,
         tag: str,
@@ -324,13 +322,11 @@ class LocalGitTransport:
         self,
         *,
         repo: str,
-        workspace_key: str,
         repo_dir: Path,
         branch: str,
         expected_head: str,
         slot_uid: int | None = None,
     ) -> PushResult:
-        del workspace_key
         return git_push(
             repo_dir,
             pool_dir=pool_path(repo_dir.parent.parent, repo),
@@ -344,14 +340,12 @@ class LocalGitTransport:
         self,
         *,
         repo: str,
-        workspace_key: str,
         repo_dir: Path,
         branch: str,
         tag: str,
         expected_head: str,
         slot_uid: int | None = None,
     ) -> PushResult:
-        del workspace_key
         return git_push_release(
             repo_dir,
             pool_dir=pool_path(repo_dir.parent.parent, repo),
@@ -437,6 +431,9 @@ def _slot_permissions_active(slot_uid: int | None) -> bool:
     return slot_uid is not None and platform.system() == "Linux" and os.geteuid() == 0
 
 
+_REAP_TIMEOUT_SECONDS = 10.0
+
+
 def _slot_pids(slot_uid: int, proc_root: Path = Path("/proc")) -> tuple[int, ...]:
     """Return non-zombie process ids owned by the slot UID.
 
@@ -486,17 +483,28 @@ def _reap_slot(slot_uid: int | None) -> None:
     long enough to observe or interfere with the next task assigned to that UID,
     and its `/tmp` files must not outlive the task (see `_sweep_slot_tmp`).
     Processes die first so none can recreate files behind the sweep.
+
+    Raises `RuntimeError` when processes keep coming back; the slot must not
+    be used again then.
     """
     if not _slot_permissions_active(slot_uid):
         return
     assert slot_uid is not None
-    for pid in _slot_pids(slot_uid):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            continue
-        except OSError as exc:
-            log.warning("failed to kill slot user %s process %s: %s", slot_uid, pid, exc)
+    deadline = time.monotonic() + _REAP_TIMEOUT_SECONDS
+    while _slot_pids(slot_uid):
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"processes of slot user {slot_uid} survived being killed")
+        # `kill -1` as that user reaches all of its processes at once. Killing
+        # them one by one loses against a process that keeps forking.
+        subprocess.run(
+            ["sh", "-c", "kill -s KILL -- -1"],
+            cwd="/",
+            check=False,
+            capture_output=True,
+            timeout=_REAP_TIMEOUT_SECONDS,
+            **_slot_subprocess_kwargs(slot_uid),
+        )
+        time.sleep(0.02)
     _sweep_slot_tmp(slot_uid)
 
 
@@ -911,19 +919,21 @@ class SandboxManager:
         (no embedded credentials). Auth is supplied per-call by the transport.
         """
         target = self.pool_path(repo)
-        if (target / ".git").exists() or (target / "HEAD").exists():
-            self._reset_origin_url(target, clone_url)
-            if refresh:
-                self.transport.fetch_pool(repo=repo, pool_dir=target)
+        # Also locked for callers of their own: a fetch overwrites the pool's
+        # FETCH_HEAD, which `ensure_workspace` reads a pull request's head from.
+        with self._repo_lock(repo):
+            if (target / ".git").exists() or (target / "HEAD").exists():
+                self._reset_origin_url(target, clone_url)
+                if refresh:
+                    self.transport.fetch_pool(repo=repo, pool_dir=target)
+                return target
+            self.transport.clone_pool(
+                repo=repo,
+                clone_url=clone_url,
+                default_branch=default_branch,
+                target=target,
+            )
             return target
-        target.mkdir(parents=True, exist_ok=True)
-        self.transport.clone_pool(
-            repo=repo,
-            clone_url=clone_url,
-            default_branch=default_branch,
-            target=target,
-        )
-        return target
 
     @staticmethod
     def _reset_origin_url(repo_dir: Path, clone_url: str) -> None:
@@ -972,11 +982,12 @@ class SandboxManager:
         author_name: str,
         author_email: str,
         slot_uid: int | None,
-    ) -> None:
+    ) -> dict[str, str]:
         """Create the checkout at `repo_dir` from commit `start`, or refresh it when `start` is None.
 
         Everything runs as the slot: the repository is its own, config and
-        hooks included. `branch` None leaves HEAD detached.
+        hooks included. `branch` None leaves HEAD detached. Returns the
+        `origin/*` refs the checkout had before.
         """
 
         def git(*args: str, input: str | None = None) -> str:
@@ -1019,6 +1030,7 @@ class SandboxManager:
         if start is not None:
             git("symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{default_branch}")
             git("checkout", "-q", *(("-b", branch) if branch else ("--detach",)), start)
+        return present
 
     def _enter_workspace(
         self,
@@ -1134,7 +1146,8 @@ class SandboxManager:
             )
 
             start: str | None = None
-            if not resumed:
+            # A review always looks at the pull request as it is now.
+            if pr_head is not None or not resumed:
                 if pr_head is not None:
                     self.transport.fetch_pr_head(
                         repo=repo,
@@ -1164,10 +1177,10 @@ class SandboxManager:
                 slot_uid=slot_uid,
                 new_checkout=not resumed,
             )
-            self._open_checkout(
+            seen = self._open_checkout(
                 work_dir,
                 pool,
-                start=start,
+                start=None if resumed else start,
                 branch=None if pr_head is not None else branch,
                 default_branch=default_branch,
                 author_name=author_name,
@@ -1176,8 +1189,11 @@ class SandboxManager:
             )
             if work_dir != repo_dir:
                 work_dir.rename(repo_dir)
+            elif start is not None:
+                self._move_review(repo_dir, start, slot_uid)
             else:
                 branch = self._resumed_branch(repo_dir, branch, slot_uid)
+                self._catch_up(repo_dir, branch, seen.get(f"{origin}/{branch}"), slot_uid)
             workspace = Workspace(
                 root=ws_root,
                 repo_dir=repo_dir,
@@ -1198,8 +1214,9 @@ class SandboxManager:
 
         A rename may not have reached the caller. The slot writes HEAD though,
         and the push goes to this branch, so only the issue's own
-        `<prefix>/<hex>/` names are taken from it. On any other branch the
-        checkout goes back to `expected`, because a push sends HEAD.
+        `<prefix>/<hex>/` names are taken from it. From any other branch HEAD
+        goes back to `expected`, because a push sends HEAD; the files stay as
+        they are, so nothing the agent did there is lost.
         """
         symref = ["git", "symbolic-ref", "--quiet", "--short", "HEAD"]
         current = _safe_run(
@@ -1223,8 +1240,45 @@ class SandboxManager:
         )
         if same_issue:
             return found
-        _slot_git(["checkout", "-q", expected], repo_dir, slot_uid, slot_group=self._slot_group)
+
+        def git(*args: str) -> str:
+            return _slot_git(list(args), repo_dir, slot_uid, slot_group=self._slot_group)
+
+        if git("for-each-ref", f"refs/heads/{expected}"):
+            git("symbolic-ref", "HEAD", f"refs/heads/{expected}")
+        else:
+            git("checkout", "-q", "-b", expected)
         return expected
+
+    def _catch_up(self, repo_dir: Path, branch: str, seen: str | None, slot_uid: int | None) -> None:
+        """Bring in what others pushed to `branch` since the checkout saw it at `seen`.
+
+        Where that is no fast-forward, `origin/<branch>` goes back to `seen`.
+        It is the lease of the next push, which has to fail until the agent has
+        fetched and merged those commits, or it would replace them.
+        """
+
+        def git(*args: str) -> str:
+            return _slot_git(list(args), repo_dir, slot_uid, slot_group=self._slot_group)
+
+        ref = f"refs/remotes/origin/{branch}"
+        tip = git("for-each-ref", "--format=%(objectname)", ref).strip()
+        if not tip or tip == seen:
+            return
+        try:
+            git("merge", "-q", "--ff-only", ref)
+        except GitCommandError as exc:
+            log.warning("origin moved %s in a way the checkout cannot follow: %s", branch, exc.stderr[:300])
+            git("update-ref", *((ref, seen) if seen else ("-d", ref)))
+
+    def _move_review(self, repo_dir: Path, head: str, slot_uid: int | None) -> None:
+        """Put a resumed review checkout on `head`, dropping whatever an earlier attempt left there."""
+
+        def git(*args: str) -> str:
+            return _slot_git(list(args), repo_dir, slot_uid, slot_group=self._slot_group)
+
+        if git("rev-parse", "HEAD").strip() != head:
+            git("checkout", "-q", "--force", "--detach", head)
 
     def ensure_release_workspace(
         self,
@@ -1283,7 +1337,7 @@ class SandboxManager:
             if work_dir != repo_dir:
                 work_dir.rename(repo_dir)
             for command in (
-                ["checkout", "-B", default_branch, f"origin/{default_branch}"],
+                ["checkout", "--force", "-B", default_branch, f"origin/{default_branch}"],
                 ["reset", "--hard", f"origin/{default_branch}"],
                 ["clean", "-fd"],
             ):

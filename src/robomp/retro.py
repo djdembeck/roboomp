@@ -249,11 +249,11 @@ def _slot_isolation_required(settings: Settings) -> bool:
     return settings.slot_isolation == "enabled" or (settings.slot_isolation == "auto" and os.geteuid() == 0)
 
 
-def _default_retro_slot_uid(settings: Settings) -> int | None:
+def idle_slot_uid(settings: Settings) -> int | None:
     """Pick an idle slot UID for one-shot CLI invocations when no shared `SlotPool` is running.
 
     Walks light slots highest-first (opposite `SlotPool`'s FIFO checkout order),
-    then work slots, skipping any UID with active processes so a CLI retro run
+    then work slots, skipping any UID with active processes so a CLI command
     never shares a UID with a live agent. Raises if every configured slot is busy.
     """
     if not _slot_isolation_required(settings):
@@ -503,7 +503,7 @@ class RetroService:
                 dossier_markdown=dossier_md,
             )
 
-        effective_slot_uid = slot_uid if slot_uid is not None else _default_retro_slot_uid(self._settings)
+        effective_slot_uid = slot_uid if slot_uid is not None else idle_slot_uid(self._settings)
         try:
             verdict = self._synthesizer.synthesize(
                 dossier=dossier,
@@ -630,10 +630,7 @@ class RetroService:
             )
         finally:
             if acquired and self._slot_pool is not None:
-                try:
-                    await asyncio.to_thread(_reap_slot, slot_uid)
-                finally:
-                    self._slot_pool.release(slot_uid)
+                await self._slot_pool.recycle(slot_uid, _reap_slot)
 
     def _scan_pool_sync(
         self,
@@ -758,10 +755,7 @@ class RetroService:
                 )
             finally:
                 if acquired and self._slot_pool is not None:
-                    try:
-                        await asyncio.to_thread(_reap_slot, slot_uid)
-                    finally:
-                        self._slot_pool.release(slot_uid)
+                    await self._slot_pool.recycle(slot_uid, _reap_slot)
             log.info(
                 "retro merged pr complete",
                 extra={

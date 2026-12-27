@@ -1723,6 +1723,14 @@ class Database:
         assert got is not None
         return got
 
+    def reopen_issue(self, key: str) -> None:
+        """Start a finalized issue over, forgetting the branch of its finished run."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE issues SET state='reproducing', branch=NULL, updated_at=? WHERE key=?",
+                (_utcnow(), key),
+            )
+
     def set_issue_state(self, key: str, state: IssueState) -> None:
         with self._lock:
             self._conn.execute(

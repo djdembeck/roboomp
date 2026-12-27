@@ -26,7 +26,7 @@ from robomp.github_client import (
 )
 from robomp.github_events import RouteDecision
 from robomp.repo_build import resolve_repo_build
-from robomp.sandbox import GitTransport, SandboxManager, Workspace
+from robomp.sandbox import GitTransport, SandboxManager, Workspace, _slot_subprocess_kwargs
 from robomp.worker import DirectiveInfo, ReleaseTaskContext, TaskInputs, ThreadMessage, run_task
 
 log = logging.getLogger(__name__)
@@ -524,6 +524,7 @@ async def handle_release_ci(
             rev_parse_head,
             workspace.repo_dir,
             safe_directory=workspace.repo_dir,
+            **_slot_subprocess_kwargs(slot_uid, slot_group=settings.slot_group),
         )
         if workspace_head != head_sha:
             db.set_release_state(key, "failed", error="main moved past release sha; human intervention")
@@ -618,6 +619,7 @@ async def triage_issue(
         # from default — the same teardown the maintainer directive-reopen uses.
         log.info("reopen re-triage", extra={"key": key, "from_state": existing.state})
         await _run_workspace_op(sandbox.remove_workspace, repo=repo.full_name, number=issue.number)
+        db.reopen_issue(key)
         if existing.classification:
             # A reopen overrides the earlier verdict (e.g. a maintainer undoing a
             # duplicate close): drop it so `classify_issue` triages from scratch
@@ -870,7 +872,7 @@ async def handle_comment(
         # afresh from default. The old branch may have been merged/deleted.
         log.info("directive reopen", extra={"key": key, "from_state": existing.state, "author": directive.author})
         await _run_workspace_op(sandbox.remove_workspace, repo=repo.full_name, number=issue.number)
-        db.upsert_issue(key=key, repo=repo.full_name, number=issue.number, state="reproducing")
+        db.reopen_issue(key)
         workspace = await _prepare_workspace(
             sandbox.ensure_workspace,
             settings=settings,
@@ -1108,7 +1110,7 @@ async def handle_pr_conversation(
             extra={"key": issue_row.key, "from_state": issue_row.state, "author": directive.author},
         )
         await _run_workspace_op(sandbox.remove_workspace, repo=issue_row.repo, number=issue_row.number)
-        db.upsert_issue(key=issue_row.key, repo=issue_row.repo, number=issue_row.number, state="reproducing")
+        db.reopen_issue(issue_row.key)
         issue_row = db.get_issue(issue_row.key) or issue_row
     # Bare @mention with no request body — the route stashes an empty
     # _robomp_directive; _directive_from_payload rejects it but the key

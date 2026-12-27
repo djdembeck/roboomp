@@ -7,6 +7,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import cast
 
 import pytest
 
-from robomp import host_tools
+from robomp import git_ops, host_tools
 from robomp.artifact_cache import ArtifactCache
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.db import Database
@@ -26,6 +27,9 @@ from robomp.sandbox import (
     LocalGitTransport,
     SandboxManager,
     Workspace,
+    _reap_slot,
+    _slot_pids,
+    _slot_subprocess_kwargs,
     pool_path,
     rename_workspace_branch,
     write_as_slot,
@@ -325,6 +329,52 @@ def test_slot_workspace_runs_bun_biome_cargo_and_git_after_root_reentry(
     _run_ok(bindings, ["git", "commit", "-m", "slot generated file"])
     status = _run_ok(bindings, ["git", "status", "--porcelain", "--untracked-files=normal"])
     assert status.stdout.strip() == ""
+
+
+def test_reaping_a_slot_catches_processes_that_keep_forking() -> None:
+    """Each one lives only until it has forked the next, so a list of pids is stale before it is used."""
+    hopper = "import os\nfor _ in range(3): os.fork()\nwhile True:\n    if os.fork(): os._exit(0)\n"
+    with subprocess.Popen(["python3", "-c", hopper], cwd="/", **_slot_subprocess_kwargs(_SLOT_ONE)):
+        while not _slot_pids(_SLOT_ONE):
+            pass
+        _reap_slot(_SLOT_ONE)
+    time.sleep(0.2)
+    assert _slot_pids(_SLOT_ONE) == ()
+
+
+def test_a_pool_is_never_writable_for_slots_while_it_is_cloned(
+    slot_tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slot that gets its own `.git/config` in there would steer git that has the forge token."""
+    root = slot_tmp_path / "workspaces"
+    pools = root / "_pool"
+    run, clone, modes = git_ops._run_pool_git, LocalGitTransport.clone_pool, []
+
+    def look() -> None:
+        modes.extend((entry.name, entry.stat().st_mode & 0o022) for entry in (pools, *pools.iterdir()))
+
+    def spy_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        look()
+        return run(*args, **kwargs)
+
+    def spy_clone(self: LocalGitTransport, **kwargs: object) -> None:
+        # In production this is a request to another container: a wide window.
+        look()
+        clone(self, **kwargs)
+
+    monkeypatch.setattr(git_ops, "_run_pool_git", spy_run)
+    monkeypatch.setattr(LocalGitTransport, "clone_pool", spy_clone)
+    pools.mkdir(parents=True)
+    os.chown(pools, 0, _SHARED_OMP_GID)
+    pools.chmod(0o2750)
+    previous = os.umask(0o002)  # as in the entrypoint
+    try:
+        _ensure_workspace(root, upstream_repo, number=1, slot_uid=_SLOT_ONE)
+    finally:
+        os.umask(previous)
+
+    assert len(modes) > 1
+    assert {mode for _, mode in modes} == {0}
 
 
 def test_git_pool_metadata_survives_root_push_and_retry_slot(

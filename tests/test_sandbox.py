@@ -4,7 +4,6 @@ import os
 import platform
 import shlex
 import shutil
-import signal
 import stat
 import subprocess
 import threading
@@ -605,15 +604,22 @@ def test_reap_slot_kills_slot_uid_on_linux_root(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
-    monkeypatch.setattr("robomp.sandbox._slot_pids", lambda _uid: (111, 222))
-    monkeypatch.setattr("robomp.sandbox.os.kill", lambda pid, sig: calls.append((pid, sig)))
+    # The first round misses a process that was just being forked.
+    left = [(111, 222), (333,), ()]
+    monkeypatch.setattr("robomp.sandbox._slot_pids", lambda _uid: left.pop(0))
+    monkeypatch.setattr("robomp.sandbox.subprocess.run", lambda _cmd, **kwargs: calls.append(kwargs["user"]))
     swept: list[int] = []
     monkeypatch.setattr("robomp.sandbox._sweep_slot_tmp", swept.append)
 
     _reap_slot(2001)
 
-    assert calls == [(111, signal.SIGKILL), (222, signal.SIGKILL)]
+    assert calls == [2001, 2001]
     assert swept == [2001]
+
+    monkeypatch.setattr("robomp.sandbox._REAP_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr("robomp.sandbox._slot_pids", lambda _uid: (111,))
+    with pytest.raises(RuntimeError, match="survived"):
+        _reap_slot(2001)
 
 
 def test_sweep_slot_tmp_removes_only_owner_entries_without_following_symlinks(tmp_path: Path) -> None:
@@ -1676,18 +1682,22 @@ def test_ensure_workspace_acquires_repo_lock(tmp_path: Path, monkeypatch: pytest
         events.append(("lock", repo))
         return Rec()
 
+    def held() -> int:
+        return events.count("acquire") - events.count("release")
+
+    pool_work: list[int] = []
     monkeypatch.setattr(mgr, "_repo_lock", fake_lock)
     mgr.transport = SimpleNamespace(
-        clone_pool=lambda **k: None,
-        fetch_pool=lambda **k: None,
-        fetch_base_ref=lambda **k: None,
+        clone_pool=lambda **k: pool_work.append(held()),
+        fetch_pool=lambda **k: pool_work.append(held()),
+        fetch_base_ref=lambda **k: pool_work.append(held()),
         fetch_pr_head=lambda **k: None,
     )  # type: ignore
     ok = subprocess.CompletedProcess(["x"], 0, "0" * 40, "")
     monkeypatch.setattr("robomp.sandbox._safe_run", lambda *a, **k: ok)
     monkeypatch.setattr("robomp.sandbox._chown_workspace", lambda *a, **k: None)
     monkeypatch.setattr("robomp.sandbox._provision_runtime_dirs", lambda *a, **k: None)
-    monkeypatch.setattr(mgr, "_open_checkout", lambda *a, **k: None)
+    monkeypatch.setattr(mgr, "_open_checkout", lambda *a, **k: pool_work.append(held()) or {})
 
     ws = mgr.ensure_workspace(
         repo="o/r",
@@ -1700,9 +1710,14 @@ def test_ensure_workspace_acquires_repo_lock(tmp_path: Path, monkeypatch: pytest
         slot_uid=None,
     )
     assert ("lock", "o/r") in events
-    assert events.count("acquire") == 1
-    assert events.count("release") == 1
+    assert len(pool_work) == 3 and all(pool_work)
+    assert held() == 0
     assert ws.repo_full_name == "o/r"
+
+    # Its other callers do not hold the lock themselves.
+    pool_work.clear()
+    mgr.ensure_clone(repo="o/r", clone_url="https://x/o/r.git", default_branch="main")
+    assert pool_work == [1]
 
 
 def test_remove_workspace_acquires_repo_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1915,13 +1930,97 @@ def test_resuming_ignores_a_branch_of_another_issue(tmp_path: Path, upstream_rep
     mgr = SandboxManager(tmp_path / "workspaces")
     victim = _ensure(mgr, upstream_repo, 20).branch
     ws = _ensure(mgr, upstream_repo, 21)
+    ours = _head(ws.repo_dir)
     _git(["checkout", "-b", victim], cwd=ws.repo_dir)
     _commit(ws.repo_dir, "scratch.txt")
 
     again = _ensure(mgr, upstream_repo, 21)
     assert again.branch == ws.branch
-    # A push sends HEAD, so HEAD has to be on that branch too.
-    assert not (again.repo_dir / "scratch.txt").exists()
+    # A push sends HEAD, so HEAD has to be on that branch too; the work itself is kept.
+    assert _head(again.repo_dir) == ours
+    assert (again.repo_dir / "scratch.txt").exists()
+
+
+def test_resuming_brings_in_what_a_maintainer_pushed(tmp_path: Path, upstream_repo: Path) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws, theirs = _pushed_then_extended(mgr, tmp_path, upstream_repo)
+
+    assert _head(_ensure(mgr, upstream_repo, 21).repo_dir) == theirs
+
+
+def test_a_push_after_resuming_never_replaces_a_maintainers_commit(tmp_path: Path, upstream_repo: Path) -> None:
+    from robomp.git_ops import push as git_push
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws, theirs = _pushed_then_extended(mgr, tmp_path, upstream_repo)
+    _commit(ws.repo_dir, "unpushed.txt")
+
+    again = _ensure(mgr, upstream_repo, 21)
+    diverged = _commit(again.repo_dir, "more.txt")
+    pool = mgr.pool_path("octo/widget")
+    with pytest.raises(GitCommandError):
+        git_push(again.repo_dir, pool_dir=pool, branch=ws.branch, expected_head=diverged, token=None)
+
+    # Once the agent has fetched and merged them, the push goes through.
+    _git(["fetch", "-q", "origin"], cwd=again.repo_dir)
+    _git(["rebase", "-q", f"origin/{ws.branch}"], cwd=again.repo_dir)
+    merged = _head(again.repo_dir)
+    git_push(again.repo_dir, pool_dir=pool, branch=ws.branch, expected_head=merged, token=None)
+    _git(["merge-base", "--is-ancestor", theirs, merged], cwd=again.repo_dir)
+
+
+def _pushed_then_extended(mgr: SandboxManager, tmp_path: Path, upstream_repo: Path) -> tuple[Workspace, str]:
+    """A checkout whose pushed branch got another commit from a maintainer, and that commit."""
+    from robomp.git_ops import push as git_push
+
+    ws = _ensure(mgr, upstream_repo, 21)
+    mine = _commit(ws.repo_dir, "mine.txt")
+    pool = mgr.pool_path("octo/widget")
+    git_push(ws.repo_dir, pool_dir=pool, branch=ws.branch, expected_head=mine, token=None)
+    seed = tmp_path / "seed"
+    _git(["fetch", "origin", ws.branch], cwd=seed)
+    _git(["checkout", "-b", "theirs", "FETCH_HEAD"], cwd=seed)
+    theirs = _commit(seed, "maintainer.txt")
+    _git(["push", "origin", f"theirs:{ws.branch}"], cwd=seed)
+    return ws, theirs
+
+
+def test_a_resumed_review_follows_the_pull_request(tmp_path: Path, upstream_repo: Path) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    seed = tmp_path / "seed"
+    _git(["checkout", "-b", "contrib"], cwd=seed)
+    first = _commit(seed, "one.txt")
+    _git(["push", "origin", "HEAD:refs/pull/9/head"], cwd=seed)
+    ws = _ensure(mgr, upstream_repo, 9, pr_head=9)
+    assert _head(ws.repo_dir) == first
+    # An earlier attempt may leave edits and a branch of its own.
+    _git(["checkout", "-q", "-b", "tmp"], cwd=ws.repo_dir)
+    (ws.repo_dir / "one.txt").write_text("edited", encoding="utf-8")
+
+    second = _commit(seed, "two.txt")
+    _git(["push", "origin", "HEAD:refs/pull/9/head"], cwd=seed)
+    again = _ensure(mgr, upstream_repo, 9, pr_head=9)
+
+    assert _head(again.repo_dir) == second
+    assert (again.repo_dir / "one.txt").read_text(encoding="utf-8") != "edited"
+
+
+def test_an_interrupted_clone_is_started_over(tmp_path: Path, upstream_repo: Path) -> None:
+    """A killed `git clone` leaves a repository that looks usable but has no commits."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    pool = mgr.pool_path("octo/widget")
+
+    def killed(args: list[str], *_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        _git(["init", "-q", args[-1]], cwd=tmp_path)
+        return subprocess.CompletedProcess(args, 124, "", "timed out")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("robomp.git_ops._run_pool_git", killed)
+        with pytest.raises(GitCommandError):
+            _ensure(mgr, upstream_repo, 21)
+    assert not pool.exists()
+
+    assert _head(_ensure(mgr, upstream_repo, 21).repo_dir) == _head(tmp_path / "seed")
 
 
 def test_a_reopened_issue_starts_from_the_default_branch(tmp_path: Path, upstream_repo: Path) -> None:

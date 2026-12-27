@@ -145,6 +145,11 @@ class WorkerPool:
         if self.sandbox.artifact_cache is not None and self.settings.artifact_cache_gc_interval_seconds > 0:
             self._workers.append(asyncio.create_task(self._artifact_cache_gc_loop(), name="robomp-artifact-gc"))
 
+    def _clean_slot(self, slot_uid: int | None) -> None:
+        """Kill what a task left running, then shut its slot out of the workspaces it could enter."""
+        _reap_slot(slot_uid)
+        self.sandbox.close_workspaces(slot_uid)
+
     async def stop(self, *, drain_timeout: float = 25.0, kill_timeout: float = 5.0) -> None:
         """Halt the dispatcher, then drain (or kill) in-flight `_run_event` tasks.
 
@@ -434,11 +439,7 @@ class WorkerPool:
             # both live only in memory, so nothing else would ever free them.
             try:
                 if slot_acquired and slots is not None:
-                    try:
-                        await asyncio.to_thread(_reap_slot, slot_uid)
-                        await asyncio.to_thread(self.sandbox.close_workspaces, slot_uid)
-                    finally:
-                        slots.release(slot_uid)
+                    await slots.recycle(slot_uid, self._clean_slot)
                 # A moved run needs its installed dependencies again right away.
                 if not moved:
                     await self._reclaim_event_caches(row)

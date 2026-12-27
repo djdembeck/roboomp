@@ -39,7 +39,8 @@ from robomp.manual_triage import (
 from robomp.provision import provision_all
 from robomp.repo_build import resolve_repo_build
 from robomp.repo_config import FileConfig, GatewayConfig, ManifestSet, RepoProfile, load_file_config
-from robomp.sandbox import GitTransport, SandboxManager
+from robomp.retro import idle_slot_uid
+from robomp.sandbox import GitTransport, SandboxManager, _reap_slot
 from robomp.server import _build_github_and_transport, create_app
 from robomp.setup_wizard import run_setup
 
@@ -435,44 +436,55 @@ async def _warm_repo(
     cache: ArtifactCache,
     db: Database,
 ) -> list[dict[str, Any]]:
-    """Check out `origin/<default>` in the repo's release worktree, bootstrap it, build missing caches."""
+    """Check out `origin/<default>` in the repo's release checkout, bootstrap it, build missing caches.
+
+    Works as an idle slot: installs and builds run the repository's code.
+    """
     repo_info = await github.get_repo(repo)
     profile = await resolve_repo_build(github, repo, cfg.for_repo(repo))
-    workspace = await asyncio.to_thread(
-        sandbox.ensure_release_workspace,
-        profile=profile,
-        repo=repo,
-        clone_url=repo_info.clone_url,
-        default_branch=repo_info.default_branch,
-        tag="_cache-warm",
-        author_name=cfg.resolved_author_name,
-        author_email=cfg.git_author_email,
-    )
-    bindings = ToolBindings(
-        db=db,
-        github=github,
-        git_transport=transport,
-        repo=repo_info,
-        issue=None,
-        workspace=workspace,
-        loop=asyncio.get_running_loop(),
-        author_name=cfg.resolved_author_name,
-        author_email=cfg.git_author_email,
-        settings=cfg,
-        repo_profile=profile,
-        release=ReleaseToolContext(
+    slot_uid = idle_slot_uid(cfg)
+    try:
+        workspace = await asyncio.to_thread(
+            sandbox.ensure_release_workspace,
+            profile=profile,
             repo=repo,
-            tag="_cache-warm",
-            version="",
-            key=f"{repo}#cache-warm",
-            expected_sha="",
+            clone_url=repo_info.clone_url,
             default_branch=repo_info.default_branch,
-        ),
-    )
-    await asyncio.to_thread(host_tools.bootstrap_workspace, bindings)
-    return await asyncio.to_thread(
-        host_tools.build_missing_artifact_caches, bindings, artifact_cache=cache, force_build_on_miss=True
-    )
+            tag="_cache-warm",
+            author_name=cfg.resolved_author_name,
+            author_email=cfg.git_author_email,
+            slot_uid=slot_uid,
+        )
+        bindings = ToolBindings(
+            db=db,
+            github=github,
+            git_transport=transport,
+            repo=repo_info,
+            issue=None,
+            workspace=workspace,
+            loop=asyncio.get_running_loop(),
+            author_name=cfg.resolved_author_name,
+            author_email=cfg.git_author_email,
+            settings=cfg,
+            repo_profile=profile,
+            slot_uid=slot_uid,
+            release=ReleaseToolContext(
+                repo=repo,
+                tag="_cache-warm",
+                version="",
+                key=f"{repo}#cache-warm",
+                expected_sha="",
+                default_branch=repo_info.default_branch,
+            ),
+        )
+        await asyncio.to_thread(host_tools.bootstrap_workspace, bindings)
+        return await asyncio.to_thread(
+            host_tools.build_missing_artifact_caches, bindings, artifact_cache=cache, force_build_on_miss=True
+        )
+    finally:
+        _reap_slot(slot_uid)
+        if slot_uid is not None:
+            sandbox.close_workspaces(slot_uid)
 
 
 @cache_group.command("warm")

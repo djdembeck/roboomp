@@ -756,7 +756,6 @@ def test_proxy_git_transport_push_happy(proxy_settings: Settings, upstream_repo:
     )
     result = transport.push_branch(
         repo="octo/widget",
-        workspace_key=workspace_key("octo/widget", 1),
         repo_dir=Path(proxy_settings.workspace_root) / workspace_key("octo/widget", 1) / "repo",
         branch=branch,
         expected_head=head,
@@ -781,7 +780,6 @@ def test_proxy_git_transport_push_head_drift(proxy_settings: Settings, upstream_
     with pytest.raises(HeadDriftError):
         transport.push_branch(
             repo="octo/widget",
-            workspace_key=workspace_key("octo/widget", 1),
             repo_dir=Path(proxy_settings.workspace_root) / workspace_key("octo/widget", 1) / "repo",
             branch=branch,
             expected_head="0" * 40,
@@ -817,70 +815,31 @@ def test_proxy_git_transport_fetch_pr_head_body() -> None:
     ]
 
 
-def test_proxy_git_transport_push_slot_uid_body() -> None:
-    captured: list[dict[str, object]] = []
+def test_proxy_git_transport_push_bodies(proxy_settings: Settings, upstream_repo: Path) -> None:
+    """The proxy gets commit ids only, and every push after the first leases what the one before it left."""
+    branch = "farm/abc/feat"
+    repo_dir, head = _stage_workspace(proxy_settings, upstream_repo, "octo/widget", 1, branch)
+    captured: list[tuple[str, dict[str, object]]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(json.loads(request.content))
-        return httpx.Response(200, json={"head": "abc123", "branch": "farm/abc/feat"})
+        captured.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={})
 
     transport = ProxyGitTransport(
         base_url="http://proxy.test",
         hmac_key=_HMAC,
         transport=httpx.MockTransport(handler),
     )
-    transport.push_branch(
-        repo="octo/widget",
-        workspace_key="octo__widget__1",
-        repo_dir=Path("/unused"),
-        branch="farm/abc/feat",
-        expected_head="abc123",
-        slot_uid=2001,
-    )
-    transport.push_branch(
-        repo="octo/widget",
-        workspace_key="octo__widget__1",
-        repo_dir=Path("/unused"),
-        branch="farm/abc/feat",
-        expected_head="abc123",
-    )
+    for _ in range(2):
+        transport.push_branch(repo="octo/widget", repo_dir=repo_dir, branch=branch, expected_head=head)
+    transport.push_release(repo="octo/widget", repo_dir=repo_dir, branch="main", tag="v1.2.3", expected_head=head)
 
-    assert captured[0]["slot_uid"] == 2001
-    assert "slot_uid" not in captured[1]
-
-
-def test_proxy_git_transport_push_release_body() -> None:
-    captured: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return httpx.Response(200, json={"head": "abc123", "branch": "main", "tag": "v1.2.3"})
-
-    transport = ProxyGitTransport(
-        base_url="http://proxy.test",
-        hmac_key=_HMAC,
-        transport=httpx.MockTransport(handler),
-    )
-    result = transport.push_release(
-        repo="octo/widget",
-        workspace_key="octo__widget__release",
-        repo_dir=Path("/unused"),
-        branch="main",
-        tag="v1.2.3",
-        expected_head="abc123",
-        slot_uid=2001,
-    )
-
-    assert result.head == "abc123"
-    assert captured[0].url.path == "/gh/v1/git/push_release"
-    assert json.loads(captured[0].content) == {
-        "repo": "octo/widget",
-        "workspace_key": "octo__widget__release",
-        "branch": "main",
-        "tag": "v1.2.3",
-        "expected_head": "abc123",
-        "slot_uid": 2001,
-    }
+    push = {"repo": "octo/widget", "branch": branch, "head": head}
+    assert captured == [
+        ("/gh/v1/git/push", push | {"lease": ""}),
+        ("/gh/v1/git/push", push | {"lease": head}),
+        ("/gh/v1/git/push_release", {"repo": "octo/widget", "branch": "main", "tag": "v1.2.3", "head": head}),
+    ]
 
 
 # Sanity: signed POST headers from ProxyGitTransport._post verify cleanly.

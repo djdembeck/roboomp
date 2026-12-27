@@ -22,7 +22,7 @@ from typing import Any, Literal, cast
 
 import httpx
 
-from robomp.git_ops import CLONE_TIMEOUT_SECONDS, GitCommandError, HeadDriftError, PushResult
+from robomp.git_ops import CLONE_TIMEOUT_SECONDS, GitCommandError, PushResult, StagedPush, record_push, stage_push
 from robomp.github_client import (
     CommentInfo,
     GitHubError,
@@ -48,6 +48,7 @@ from robomp.github_client import (
     WorkflowRunInfo,
 )
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, sign
+from robomp.sandbox import pool_path
 
 log = logging.getLogger(__name__)
 
@@ -76,13 +77,12 @@ def _decode_error(resp: httpx.Response) -> Exception:
                 str(err.get("message") or "github error"),
                 retry_after=err.get("retry_after"),
             )
-        if kind in ("git", "head_drift"):
+        if kind == "git":
             cmd = err.get("cmd") or ["git"]
             stdout = str(err.get("stdout") or "")
             stderr = str(err.get("stderr") or "")
             returncode = int(err.get("returncode") or 1)
-            klass = HeadDriftError if kind == "head_drift" else GitCommandError
-            return klass(list(cmd), returncode, stdout, stderr)
+            return GitCommandError(list(cmd), returncode, stdout, stderr)
     if isinstance(body, dict) and isinstance(body.get("detail"), str):
         # The proxy's own refusals (allowlist, webhook target, auth) are FastAPI `{"detail": ...}`.
         return GitHubError(resp.status_code, body["detail"])
@@ -619,47 +619,39 @@ class ProxyGitTransport:
         self,
         *,
         repo: str,
-        workspace_key: str,
         repo_dir: Path,
         branch: str,
         expected_head: str,
         slot_uid: int | None = None,
     ) -> PushResult:
-        del repo_dir
-        body: dict[str, Any] = {
-            "repo": repo,
-            "workspace_key": workspace_key,
-            "branch": branch,
-            "expected_head": expected_head,
-        }
-        if slot_uid is not None:
-            body["slot_uid"] = slot_uid
-        data = self._post("/gh/v1/git/push", body)
-        return PushResult(head=str(data.get("head") or expected_head), branch=str(data.get("branch") or branch))
+        staged = self._stage(repo, repo_dir, branch, expected_head, slot_uid)
+        self._post("/gh/v1/git/push", {"repo": repo, "branch": branch, "head": staged.head, "lease": staged.lease})
+        return record_push(repo_dir, branch, staged.head, slot_uid)
 
     def push_release(
         self,
         *,
         repo: str,
-        workspace_key: str,
         repo_dir: Path,
         branch: str,
         tag: str,
         expected_head: str,
         slot_uid: int | None = None,
     ) -> PushResult:
-        del repo_dir
-        body: dict[str, Any] = {
-            "repo": repo,
-            "workspace_key": workspace_key,
-            "branch": branch,
-            "tag": tag,
-            "expected_head": expected_head,
-        }
-        if slot_uid is not None:
-            body["slot_uid"] = slot_uid
-        data = self._post("/gh/v1/git/push_release", body)
-        return PushResult(head=str(data.get("head") or expected_head), branch=str(data.get("branch") or branch))
+        staged = self._stage(repo, repo_dir, branch, expected_head, slot_uid)
+        self._post("/gh/v1/git/push_release", {"repo": repo, "branch": branch, "tag": tag, "head": staged.head})
+        return record_push(repo_dir, branch, staged.head, slot_uid)
+
+    @staticmethod
+    def _stage(repo: str, repo_dir: Path, branch: str, expected_head: str, slot_uid: int | None) -> StagedPush:
+        """Hand the commits over through the shared pool: the proxy, which has the token, never opens a checkout."""
+        return stage_push(
+            repo_dir,
+            pool_dir=pool_path(repo_dir.parent.parent, repo),
+            branch=branch,
+            expected_head=expected_head,
+            slot_uid=slot_uid,
+        )
 
 
 # ---------- payload helpers ----------

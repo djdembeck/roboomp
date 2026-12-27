@@ -32,8 +32,10 @@ from robomp.config import Settings
 from robomp.git_ops import (
     CLONE_TIMEOUT_SECONDS,
     GitCommandError,
-    HeadDriftError,
+    StagedPush,
     pool_run_kwargs,
+    push_release_staged,
+    push_staged,
     validate_fetch_ref,
 )
 from robomp.git_ops import (
@@ -48,16 +50,9 @@ from robomp.git_ops import (
 from robomp.git_ops import (
     fetch_ref as git_fetch_ref,
 )
-from robomp.git_ops import (
-    push as git_push,
-)
-from robomp.git_ops import (
-    push_release as git_push_release,
-)
 from robomp.github_client import IMAGE_EXTENSIONS, REACTION_CONTENTS, REACTION_SUBJECTS, GitHubClient, GitHubError
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, verify
 from robomp.sandbox import pool_path
-from robomp.sandbox import workspace_key as compute_workspace_key
 from robomp.setup_wizard import webhook_url
 
 log = logging.getLogger(__name__)
@@ -94,20 +89,18 @@ def _gh_error_response(exc: GitHubError) -> JSONResponse:
 def _git_error_response(
     exc: GitCommandError,
     *,
-    head_drift: bool = False,
     client_error: bool = False,
 ) -> JSONResponse:
     payload: dict[str, Any] = {
         "error": {
-            "kind": "head_drift" if head_drift else "git",
+            "kind": "git",
             "returncode": exc.returncode,
             "cmd": exc.cmd,
             "stdout": exc.stdout,
             "stderr": exc.stderr,
         }
     }
-    status_code = 409 if head_drift else 400 if client_error else 502
-    return JSONResponse(payload, status_code=status_code)
+    return JSONResponse(payload, status_code=400 if client_error else 502)
 
 
 def _require_str(value: Any, field: str) -> str:
@@ -177,12 +170,14 @@ def _require_release_tag(value: Any) -> str:
     return tag
 
 
-def _optional_slot_uid(value: Any) -> int | None:
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or not (0 < value < 65536):
-        raise HTTPException(400, "missing/invalid 'slot_uid'")
-    return value
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _require_commit(value: Any, field: str) -> str:
+    commit = _require_str(value, field)
+    if not _COMMIT_RE.fullmatch(commit):
+        raise HTTPException(400, f"invalid '{field}': not a full commit id")
+    return commit
 
 
 def _optional_str_list(value: Any, field: str) -> list[str] | None:
@@ -240,14 +235,6 @@ def _require_releases_enabled(cfg: Settings, repo: str) -> None:
     if not cfg.for_repo(repo).release.enabled:
         log.warning("gh-proxy: refusing release push; releases are off", extra={"repo": repo})
         raise HTTPException(403, "releases are not enabled for this repo")
-
-
-def _workspace_repo_dir(cfg: Settings, workspace_key: str) -> Path:
-    # Defense-in-depth: workspace_key is constructed by `sandbox.workspace_key`
-    # as `<repo_with_underscores>__<number>`. Reject anything outside that shape.
-    if "/" in workspace_key or workspace_key.startswith(".") or ".." in workspace_key:
-        raise HTTPException(400, f"invalid workspace_key {workspace_key!r}")
-    return Path(cfg.workspace_root) / workspace_key / "repo"
 
 
 def _public_webhook_url(cfg: Settings) -> str | None:
@@ -495,7 +482,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         app.state.settings = settings
         yield
 
-    app = FastAPI(title="roboomp-gh-proxy", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="roboomp-gh-proxy", version="0.1.0", lifespan=lifespan, openapi_url=None)
 
     def _request_target(request: Request) -> str:
         """Canonical signing target: `path` plus raw query string if any.
@@ -1145,7 +1132,8 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             await _run_git_op(
                 git_clone,
                 target,
-                timeout=CLONE_TIMEOUT_SECONDS,
+                # Git's own limit has to end first, or a retry meets a clone that is still running.
+                timeout=CLONE_TIMEOUT_SECONDS + 15,
                 clone_url=remote.url,
                 default_branch=default_branch,
                 token=remote.token,
@@ -1234,21 +1222,15 @@ def create_proxy_app(settings: Settings) -> FastAPI:
 
     @app.post("/gh/v1/git/push")
     async def git_push_endpoint(request: Request) -> JSONResponse:
+        """Push a commit the clone pool already holds. Nothing here opens an agent's checkout."""
         data = await _json_body(request)
         repo = _require_str(data.get("repo"), "repo")
-        workspace_key = _require_str(data.get("workspace_key"), "workspace_key")
         branch = _require_branch(data.get("branch"))
-        expected_head = _require_str(data.get("expected_head"), "expected_head")
-        slot_uid = _optional_slot_uid(data.get("slot_uid"))
-        # Sanity-check workspace_key matches the repo claim.
-        expected_prefix = repo.replace("/", "__") + "__"
-        if not workspace_key.startswith(expected_prefix):
-            raise HTTPException(400, "workspace_key does not match repo")
+        head = _require_commit(data.get("head"), "head")
+        lease = data.get("lease")
+        staged = StagedPush(head=head, lease="" if lease == "" else _require_commit(lease, "lease"))
         pool_dir = _pool_dir(settings, repo)
         _require_bot_branch(settings, repo, branch)
-        repo_dir = _workspace_repo_dir(settings, workspace_key)
-        if not repo_dir.is_dir():
-            raise HTTPException(404, f"workspace not found: {workspace_key}")
         remote = await asyncio.to_thread(
             _origin_remote_auth,
             pool_dir,
@@ -1258,41 +1240,29 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             forge_web_url=forge_web_url,
         )
         try:
-            result = await _run_git_op(
-                git_push,
-                repo_dir,
-                pool_dir=pool_dir,
-                branch=branch,
-                expected_head=expected_head,
+            await _run_git_op(
+                push_staged,
+                pool_dir,
+                branch,
+                staged,
                 token=remote.token,
                 remote_url=remote.url,
                 auth_url=remote.auth_url,
-                slot_uid=slot_uid,
             )
-        except HeadDriftError as exc:
-            return _git_error_response(exc, head_drift=True)
         except GitCommandError as exc:
             return _git_error_response(exc)
-        return JSONResponse({"head": result.head, "branch": result.branch})
+        return JSONResponse({"head": head, "branch": branch})
 
     @app.post("/gh/v1/git/push_release")
     async def git_push_release_endpoint(request: Request) -> JSONResponse:
         data = await _json_body(request)
         repo = _require_str(data.get("repo"), "repo")
         _validate_repo_name(repo)
-        workspace_key = _require_str(data.get("workspace_key"), "workspace_key")
         branch = _require_branch(data.get("branch"))
         tag = _require_release_tag(data.get("tag"))
-        expected_head = _require_str(data.get("expected_head"), "expected_head")
-        slot_uid = _optional_slot_uid(data.get("slot_uid"))
-        expected_prefix = repo.replace("/", "__") + "__"
-        if not workspace_key.startswith(expected_prefix):
-            raise HTTPException(400, "workspace_key does not match repo")
+        head = _require_commit(data.get("head"), "head")
         _require_releases_enabled(settings, repo)
         pool_dir = _pool_dir(settings, repo)
-        repo_dir = _workspace_repo_dir(settings, workspace_key)
-        if not repo_dir.is_dir():
-            raise HTTPException(404, f"workspace not found: {workspace_key}")
         remote = await asyncio.to_thread(
             _origin_remote_auth,
             pool_dir,
@@ -1302,26 +1272,20 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             forge_web_url=forge_web_url,
         )
         try:
-            result = await _run_git_op(
-                git_push_release,
-                repo_dir,
-                pool_dir=pool_dir,
-                branch=branch,
-                tag=tag,
-                expected_head=expected_head,
+            await _run_git_op(
+                push_release_staged,
+                pool_dir,
+                branch,
+                tag,
+                StagedPush(head=head, lease=""),
                 token=remote.token,
                 remote_url=remote.url,
                 auth_url=remote.auth_url,
-                slot_uid=slot_uid,
             )
-        except HeadDriftError as exc:
-            return _git_error_response(exc, head_drift=True)
         except GitCommandError as exc:
             return _git_error_response(exc, client_error=True)
-        return JSONResponse({"head": result.head, "branch": result.branch, "tag": tag})
+        return JSONResponse({"head": head, "branch": branch, "tag": tag})
 
-    # Expose for tests
-    app.state.workspace_key_fn = compute_workspace_key  # type: ignore[attr-defined]
     return app
 
 

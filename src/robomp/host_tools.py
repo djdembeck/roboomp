@@ -42,7 +42,6 @@ from robomp.sandbox import (
     _slot_subprocess_kwargs,
     rename_workspace_branch,
     validate_branch_slug,
-    workspace_key,
     write_as_slot,
 )
 
@@ -315,6 +314,9 @@ def _slot_group(bindings: ToolBindings) -> str:
     return bindings.settings.slot_group if bindings.settings is not None else "omp"
 
 
+_PACKAGE_JSON_LIMIT = 4 * 1024 * 1024
+
+
 def _has_package_json_script(repo_dir: Path, name: str) -> bool:
     """Return True iff `package.json` defines a `scripts.<name>` entry.
 
@@ -322,12 +324,20 @@ def _has_package_json_script(repo_dir: Path, name: str) -> bool:
     repository-native error surfaces from the gate command instead of being
     silently swallowed here.
     """
-    package_json = repo_dir / "package.json"
-    if not package_json.is_file():
-        return False
+    # The slot can put anything here while root reads it: a symlink, a FIFO, gigabytes.
     try:
-        package = json.loads(package_json.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        fd = os.open(repo_dir / "package.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    with open(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        content = file.read(_PACKAGE_JSON_LIMIT)
+    try:
+        package = json.loads(content)
+    except ValueError:
         return True
     if not isinstance(package, Mapping):
         return True
@@ -1103,7 +1113,6 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
     try:
         result = bindings.git_transport.push_branch(
             repo=bindings.repo.full_name,
-            workspace_key=workspace_key(bindings.repo.full_name, _require_issue(bindings).number),
             repo_dir=repo_dir_path,
             branch=branch,
             expected_head=head_sha,
@@ -1378,7 +1387,6 @@ def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
         try:
             pushed = bindings.git_transport.push_release(
                 repo=release.repo,
-                workspace_key=workspace_key(release.repo, "release"),
                 repo_dir=bindings.workspace.repo_dir,
                 branch=release.default_branch,
                 tag=release.tag,
