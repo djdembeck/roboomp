@@ -262,7 +262,10 @@ async def test_notify_merged_pr_respects_opt_in_and_slot_pool(
     assert skipped is None
     assert synth.calls == []
 
-    # Merged fix PR acquires a slot UID, passes it to synthesize, and releases it.
+    reaped: list[int | None] = []
+    monkeypatch.setattr(retro_module, "_reap_slot", lambda uid: reaped.append(uid))
+
+    # Merged fix PR acquires a slot UID, passes it to synthesize, reaps it, and releases it.
     ran = await service.notify_merged_pr(
         "octo/widget",
         merge_commit_sha=fix1,
@@ -273,12 +276,30 @@ async def test_notify_merged_pr_respects_opt_in_and_slot_pool(
     assert ran is not None
     assert ran.status == "skipped_verdict"
     assert synth.slot_uids == [2011]
+    assert reaped == [2011]
     assert db.list_repo_notes("octo/widget") == []
     assert len(db.list_retro_runs("octo/widget")) == 1
     # Slot was returned to the pool.
     reacquired = await slot_pool.acquire()
     assert reacquired == 2011
     slot_pool.release(reacquired)
+
+
+def test_default_retro_slot_uid_skips_busy_slots_and_fails_when_all_busy(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "slot_isolation", "enabled")
+    highest_light = settings.light_slot_uids[-1]
+    second_light = settings.light_slot_uids[-2]
+
+    # When the highest light slot is busy, picks the next idle light slot.
+    monkeypatch.setattr(retro_module, "_slot_pids", lambda uid: (999,) if uid == highest_light else ())
+    assert retro_module._default_retro_slot_uid(settings) == second_light
+
+    # When every slot has live processes, refuses instead of colliding with a live agent.
+    monkeypatch.setattr(retro_module, "_slot_pids", lambda _uid: (999,))
+    with pytest.raises(RuntimeError, match="all slot UIDs currently have active processes"):
+        retro_module._default_retro_slot_uid(settings)
 
 
 def test_omp_retro_synthesizer_runs_toolless_in_empty_slot_dir(

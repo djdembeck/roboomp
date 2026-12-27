@@ -52,7 +52,7 @@ from robomp.notes import (
 )
 from robomp.provision import gateway_env
 from robomp.repo_config import NotesConfig
-from robomp.sandbox import SandboxManager
+from robomp.sandbox import SandboxManager, _reap_slot, _slot_pids
 from robomp.slot_pool import SlotPool
 from robomp.worker import _build_extra_env
 
@@ -250,14 +250,21 @@ def _slot_isolation_required(settings: Settings) -> bool:
 
 
 def _default_retro_slot_uid(settings: Settings) -> int | None:
-    """Fallback slot UID for one-shot CLI invocations when no shared `SlotPool` is running."""
+    """Pick an idle slot UID for one-shot CLI invocations when no shared `SlotPool` is running.
+
+    Walks light slots highest-first (opposite `SlotPool`'s FIFO checkout order),
+    then work slots, skipping any UID with active processes so a CLI retro run
+    never shares a UID with a live agent. Raises if every configured slot is busy.
+    """
     if not _slot_isolation_required(settings):
         return None
-    if settings.light_slot_uids:
-        return settings.light_slot_uids[0]
-    if settings.work_slot_uids:
-        return settings.work_slot_uids[0]
-    return None
+    candidates = (*reversed(settings.light_slot_uids), *reversed(settings.work_slot_uids))
+    if not candidates:
+        return None
+    for uid in candidates:
+        if not _slot_pids(uid):
+            return uid
+    raise RuntimeError("all slot UIDs currently have active processes; retry when a slot is idle")
 
 
 def _prepare_retro_scratch(scratch_root: Path, slot_uid: int | None) -> tuple[Path, dict[str, str]]:
@@ -623,7 +630,10 @@ class RetroService:
             )
         finally:
             if acquired and self._slot_pool is not None:
-                self._slot_pool.release(slot_uid)
+                try:
+                    await asyncio.to_thread(_reap_slot, slot_uid)
+                finally:
+                    self._slot_pool.release(slot_uid)
 
     def _scan_pool_sync(
         self,
@@ -748,7 +758,10 @@ class RetroService:
                 )
             finally:
                 if acquired and self._slot_pool is not None:
-                    self._slot_pool.release(slot_uid)
+                    try:
+                        await asyncio.to_thread(_reap_slot, slot_uid)
+                    finally:
+                        self._slot_pool.release(slot_uid)
             log.info(
                 "retro merged pr complete",
                 extra={
