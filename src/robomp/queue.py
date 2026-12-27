@@ -19,7 +19,8 @@ from robomp.config import Settings
 from robomp.db import Database, EventRow
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import ReactionSubject
-from robomp.sandbox import GitTransport, SandboxManager, _reap_slot
+from robomp.provision import trim_slot_caches
+from robomp.sandbox import GitTransport, SandboxManager, _reap_slot, _slot_permissions_active
 from robomp.slot_pool import SlotPool
 from robomp.worker import WorkSlotNeeded
 
@@ -130,6 +131,8 @@ class WorkerPool:
             _reap_slot(slot_uid)
         finally:
             self.sandbox.close_workspaces(slot_uid)
+        if self.settings.manifests is not None and _slot_permissions_active(slot_uid):
+            trim_slot_caches(self.settings.manifests.all_shared_caches(), slot_uid)
 
     async def start(self) -> None:
         await self._reap_all_slots()

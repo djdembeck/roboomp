@@ -70,28 +70,41 @@ recipe = "fetch-assets"
 timeout = 300
 best_effort = true
 
-# Cargo registry/target, the rustup toolchain, and the uv / Go caches are safe
-# to share across slots (their tools lock them; under /data/cache, closed to
-# contributors' PRs).
+# The rustup toolchain, the Cargo registry and the uv / Go caches are safe to
+# share across slots: their tools lock them. A contributor's PR may read the
+# first two, never write them, as long as they hold all its checkout needs. Its
+# builds then find crates and compiler under the paths the compile cache knows.
+[[profiles.tern.workspace.shared_caches]]
+name = "rustup"
+path = "/data/cache/rustup"
+env = "RUSTUP_HOME"
+pr_check = "cargo --version"
+
 [[profiles.tern.workspace.shared_caches]]
 name = "cargo"
 path = "/data/cache/cargo"
 env = "CARGO_HOME"
+pr_check = "cargo fetch --locked --offline --target x86_64-unknown-linux-gnu"
 
 # Tern's own target dir: one per cargo workspace, so builds of other repos on
 # the same volume never queue behind its build-directory lock. One per slot,
 # too: build scripts chmod files they rewrite, which fails on another slot
-# UID's files.
+# UID's files. A full build is 13 GB; the compile cache refills an emptied
+# directory in about a minute.
 [[profiles.tern.workspace.shared_caches]]
 name = "tern-target"
 path = "/data/cache/tern-target"
 env = "CARGO_TARGET_DIR"
 per_slot = true
+max_gb = 40
 
+# What a slot compiled itself, on top of the store `follow` fills from main.
+# kache keeps it under KACHE_MAX_SIZE.
 [[profiles.tern.workspace.shared_caches]]
-name = "rustup"
-path = "/data/cache/rustup"
-env = "RUSTUP_HOME"
+name = "kache"
+path = "/data/cache/kache"
+env = "KACHE_CACHE_DIR"
+per_slot = true
 
 [[profiles.tern.workspace.shared_caches]]
 name = "uv"
@@ -122,10 +135,34 @@ env = "BUN_INSTALL_CACHE_DIR"
 # module dirs default to 0444). COMPILER_PATH routes cc's linker to mold, as in
 # Tern's CI.
 [profiles.tern.workspace.env]
+# Incremental state would be kept once per slot and filled the disk within days,
+# and incremental builds bypass the compile cache.
+CARGO_INCREMENTAL = "0"
+RUSTC_WRAPPER = "kache"
+KACHE_READONLY_STORE = "/data/cache/kache-main"
+KACHE_MAX_SIZE = "10GiB"
+KACHE_TRUST_DAEMON_EXECUTION = "1"
 CARGO_TERM_COLOR = "never"
 UV_LINK_MODE = "copy"
 GOFLAGS = "-modcacherw"
 COMPILER_PATH = "/usr/libexec/mold"
+
+# `robomp cache follow stencil-hq/tern` (the compile-cache service) builds main
+# with these, into the store every agent reads and none can write.
+[profiles.tern.workspace.follow]
+commands = [
+  "just assets lib app tools/oracle/native",
+  "cargo clippy --workspace --all-targets --locked --keep-going",
+  "cargo nextest run --workspace --locked --no-run",
+  "kache stats",
+]
+
+[profiles.tern.workspace.follow.env]
+KACHE_CACHE_DIR = "/data/cache/kache-main"
+KACHE_RUNTIME_DIR = "/data/kache-run"
+KACHE_READONLY_STORE = ""
+KACHE_MAX_SIZE = "100GiB"
+CARGO_BUILD_JOBS = "16"
 
 # Gates run Tern's own recipes, the same ones CI and contributors run, in
 # order. `fmt` rewrites and amends HEAD; `fmt-check` then guards that nothing

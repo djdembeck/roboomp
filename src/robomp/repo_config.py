@@ -239,13 +239,29 @@ class SharedCacheSpec(_Frozen):
     `per_slot` gives each agent slot its own subdirectory. Slots run as
     different UIDs and only a file's owner may chmod it, so a tool that rewrites
     existing entries with their mode (Cargo build scripts calling `fs::copy`)
-    fails with EPERM on another slot's output.
+    fails with EPERM on another slot's output. `max_gb` empties a slot's
+    directory after a task that left it larger.
+
+    A run on a contributor's pull request gets an empty directory of its own
+    instead, unless `pr_check` is set: that shell command runs in the pull
+    request's checkout with the shared directory readable but not writable, and
+    if it succeeds the run uses the directory that way.
     """
 
     name: str
     path: str
     env: str
     per_slot: bool = False
+    max_gb: float | None = Field(None, gt=0)
+    pr_check: str | None = Field(None, min_length=1)
+
+    @model_validator(mode="after")
+    def _fitting_options(self) -> SharedCacheSpec:
+        if self.max_gb is not None and not self.per_slot:
+            raise ValueError(f"shared cache {self.name!r}: max_gb needs per_slot, runs may be using a shared one")
+        if self.pr_check is not None and self.per_slot:
+            raise ValueError(f"shared cache {self.name!r}: pr_check cannot open a per_slot directory")
+        return self
 
     def slot_path(self, slot_uid: int) -> str:
         """The directory a `per_slot` cache reserves for `slot_uid`."""
@@ -253,14 +269,29 @@ class SharedCacheSpec(_Frozen):
 
 
 def _distinct_caches(specs: Iterable[SharedCacheSpec]) -> tuple[SharedCacheSpec, ...]:
-    """One spec per absolute path; raises `ValueError` when a path is both shared and per-slot."""
+    """One spec per absolute path; raises `ValueError` when declarations of a path would provision it differently."""
     unique: dict[str, SharedCacheSpec] = {}
     for spec in specs:
         if not PurePosixPath(spec.path).is_absolute():
             continue
-        if unique.setdefault(spec.path, spec).per_slot != spec.per_slot:
-            raise ValueError(f"shared cache path {spec.path!r} is declared both with and without per_slot")
+        first = unique.setdefault(spec.path, spec)
+        for option, same in (
+            ("per_slot", first.per_slot == spec.per_slot),
+            ("pr_check", (first.pr_check is None) == (spec.pr_check is None)),
+            ("max_gb", first.max_gb == spec.max_gb),
+        ):
+            if not same:
+                raise ValueError(f"shared cache path {spec.path!r} is declared with different {option} settings")
     return tuple(unique.values())
+
+
+class FollowSpec(_Frozen):
+    """What `robomp cache follow` builds from each new commit of the default branch."""
+
+    # Shell commands, run in order; a failing one does not stop the next.
+    commands: tuple[str, ...] = Field(min_length=1)
+    # On top of `workspace.env` and the cache variables.
+    env: dict[str, str] = Field(default_factory=dict)
 
 
 class PrivateCacheSpec(_Frozen):
@@ -470,6 +501,7 @@ class WorkspaceConfig(_Frozen):
     shared_caches: tuple[SharedCacheSpec, ...] = ()
     private_caches: tuple[PrivateCacheSpec, ...] = ()
     env: dict[str, str] = Field(default_factory=dict)
+    follow: FollowSpec | None = None
     # Files staged into the agent's `$AGENT_HOME`: relative path -> content.
     home_files: dict[str, str] = Field(default_factory=dict)
 
