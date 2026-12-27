@@ -49,6 +49,7 @@ from robomp.sandbox import (
 log = logging.getLogger(__name__)
 _AGENT_HOME = Path("/srv/agent-home")
 _PRE_PR_CHECK_MAX_OUTPUT = 12_000
+_PR_CHECK_TIMEOUT = 120.0
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
@@ -386,8 +387,34 @@ def _format_process_output(stdout: Any, stderr: Any) -> str:
     )
 
 
+def _open_shared_caches(bindings: ToolBindings) -> None:
+    """Let a run on a contributor's PR read the shared caches whose `pr_check` passes in its checkout.
+
+    Only slot isolation keeps such a run from writing them.
+    """
+    workspace = bindings.workspace
+    if not is_pr_head_branch(workspace.branch) or not _slot_permissions_active(bindings.slot_uid):
+        return
+    for cache in bindings.repo_profile.workspace.shared_caches:
+        if cache.pr_check is None:
+            continue
+        without = workspace.readable_caches - {cache.name}
+        workspace.readable_caches = without | {cache.name}
+        try:
+            proc = _run_repo_command(bindings, ["sh", "-c", cache.pr_check], timeout=_PR_CHECK_TIMEOUT)
+            passed, output = proc.returncode == 0, _format_process_output(proc.stdout, proc.stderr)
+        except (OSError, subprocess.SubprocessError) as exc:
+            passed, output = False, str(exc)
+        if not passed:
+            workspace.readable_caches = without
+            log.info(
+                "pull request needs its own cache",
+                extra={"issue": bindings.issue_key, "cache": cache.name, "output": output},
+            )
+
+
 def bootstrap_workspace(bindings: ToolBindings) -> None:
-    """Run the repo profile's `workspace.bootstrap` steps before the agent starts.
+    """Open the shared caches a PR may read, then run the profile's `workspace.bootstrap` steps, before the agent starts.
 
     A per-issue worktree is a bare source checkout; dependency installs,
     toolchain links and similar setup must happen before the agent's first
@@ -402,6 +429,7 @@ def bootstrap_workspace(bindings: ToolBindings) -> None:
     failure raises `RuntimeError` so the task does not start on a broken
     workspace.
     """
+    _open_shared_caches(bindings)
     repo_dir = bindings.workspace.repo_dir
     for step in bindings.repo_profile.workspace.bootstrap:
         if _missing_files(repo_dir, step.when_files):

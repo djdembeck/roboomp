@@ -765,6 +765,10 @@ def _run_rpc_blocking(
         if isinstance(ev, dict) and ev.get("type") == "text_delta":
             log.debug("delta", extra={"issue": bindings.issue_key, "delta": str(ev.get("delta", ""))[:200]})
 
+    # Fresh worktrees lack installed dependencies; run the repo's configured
+    # bootstrap (idempotently) so the agent can build and run tests. It also
+    # decides which caches the environment below points at.
+    host_tools.bootstrap_workspace(bindings)
     repo_profile = bindings.repo_profile
     rpc_env = _build_extra_env(settings)
     rpc_env.update(gateway_env(settings.gateway))
@@ -781,9 +785,6 @@ def _run_rpc_blocking(
         rpc_env.update(_build_guard_env(settings))
     rpc_env.update(_safe_directory_env(bindings.workspace.repo_dir))
     rpc_env.update(_git_identity_env(inputs.settings.resolved_author_name, inputs.settings.git_author_email))
-    # Fresh worktrees lack installed dependencies; run the repo's configured
-    # bootstrap (idempotently) so the agent can build and run tests.
-    host_tools.bootstrap_workspace(bindings)
     # Artifact caches that opt into `build_on_miss` are built (and captured)
     # now, so the agent starts with warm outputs; failures are logged only.
     # A PR-head checkout builds contributor code, so it never writes the cache.

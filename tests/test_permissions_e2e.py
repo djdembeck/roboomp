@@ -616,6 +616,70 @@ def test_contributor_pull_requests_cannot_reach_shared_caches(slot_tmp_path: Pat
         assert (target / "tool").read_text(encoding="utf-8") == "trusted\n"
 
 
+def test_contributor_pull_requests_read_a_shared_cache_only_as_it_is(slot_tmp_path: Path, upstream_repo: Path) -> None:
+    """`pr_check` decides per checkout; write access never follows from it."""
+    _require_linux_root()
+    shared = slot_tmp_path / "cargo"
+    cache = SharedCacheSpec(
+        name="cargo", path=str(shared), env="CARGO_HOME", pr_check='test "$(cat "$CARGO_HOME/tool")" = "$(cat wanted)"'
+    )
+    (shared / "bin").mkdir(parents=True)
+    (shared / "tool").write_text("v1\n", encoding="utf-8")
+    cache_gid = _resolve_cache_gid()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(provision.grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=cache_gid))
+        provision._share_with_slots(shared, "omp-cache", readable=True)
+    workspace = _ensure_workspace(slot_tmp_path / "workspaces", upstream_repo, number=702, slot_uid=_SLOT_ONE)
+    workspace.branch = "review/pr-702"
+    bindings = replace(
+        _bindings(
+            db=cast(Database, None),
+            tool_loop=cast(asyncio.AbstractEventLoop, None),
+            workspace=workspace,
+            upstream=upstream_repo,
+            slot_uid=_SLOT_ONE,
+        ),
+        repo_profile=_PROFILE.model_copy(update={"workspace": WorkspaceConfig(shared_caches=(cache,))}),
+    )
+
+    def run(script: str) -> str:
+        return host_tools._run_repo_command(bindings, ["sh", "-c", script]).stdout.strip()
+
+    def open_for(wanted: str) -> str:
+        _write_as_slot(bindings, "wanted", wanted)
+        host_tools.bootstrap_workspace(bindings)
+        return run('echo "$CARGO_HOME"')
+
+    assert open_for("v1\n") == str(shared)
+    assert run('cat "$CARGO_HOME/tool"') == "v1"
+    for change in ('echo evil > "$CARGO_HOME/tool"', 'touch "$CARGO_HOME/bin/new"', 'rm -f "$CARGO_HOME/tool"'):
+        assert run(f"({change}) 2>/dev/null || echo refused") == "refused"
+    # The next push asks for something the shared directory lacks.
+    private = open_for("v2\n")
+    assert Path(private).is_relative_to(workspace.root)
+    assert run('touch "$CARGO_HOME/own" && echo written') == "written"
+
+
+def test_an_oversized_slot_cache_is_emptied_for_its_slot(slot_tmp_path: Path) -> None:
+    _require_linux_root()
+    target = slot_tmp_path / "target"
+    capped = SharedCacheSpec(name="target", path=str(target), env="CARGO_TARGET_DIR", per_slot=True, max_gb=0.001)
+    uncapped = SharedCacheSpec(name="kache", path=str(slot_tmp_path / "kache"), env="KACHE_CACHE_DIR", per_slot=True)
+    output: dict[tuple[str, int], Path] = {}
+    for cache in (capped, uncapped):
+        for uid, size in ((_SLOT_ONE, 2 << 20), (_SLOT_TWO, 1 << 10)):
+            provision._provision_slot_dir(cache, uid)
+            output[cache.name, uid] = Path(cache.slot_path(uid)) / "out"
+            output[cache.name, uid].write_bytes(b"x" * size)
+
+    for uid in (_SLOT_ONE, _SLOT_TWO):
+        provision.trim_slot_caches((capped, uncapped), uid)
+
+    assert [key for key, path in output.items() if not path.exists()] == [("target", _SLOT_ONE)]
+    emptied = Path(capped.slot_path(_SLOT_ONE)).stat()
+    assert (emptied.st_uid, emptied.st_mode & 0o777) == (_SLOT_ONE, 0o700)
+
+
 def test_slot_cannot_reach_the_pool_user(slot_tmp_path: Path, upstream_repo: Path) -> None:
     """The pool's git carries the forge token in its environment."""
     _require_linux_root()

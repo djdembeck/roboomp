@@ -225,7 +225,9 @@ def test_per_slot_cache_gets_a_private_directory_per_slot(
     group_shared: list[tuple[Path, str]] = []
     monkeypatch.setattr(provision, "_is_root", lambda: True)
     monkeypatch.setattr(provision.grp, "getgrnam", {"omp-cache": SimpleNamespace(gr_gid=3000)}.__getitem__)
-    monkeypatch.setattr(provision, "_share_with_slots", lambda path, group: group_shared.append((path, group)))
+    monkeypatch.setattr(
+        provision, "_share_with_slots", lambda path, group, *, readable: group_shared.append((path, group))
+    )
     monkeypatch.setattr(provision.os, "chown", lambda path, uid, gid: owners.update({str(path): (uid, gid)}))
 
     provision._provision_shared_caches(settings, settings.manifests, {}, dry_run=False)
