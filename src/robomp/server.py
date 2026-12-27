@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from robomp import console, github_events, issue_index, steering
+from robomp import __version__, console, github_events, issue_index, steering
 from robomp.artifact_cache import ArtifactCache
 from robomp.autoclose import AutocloseScheduler
 from robomp.backlog import recover_missed, resend_failed
@@ -262,7 +262,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 kill_timeout=cfg.shutdown_kill_timeout_seconds,
             )
 
-    app = FastAPI(title="roboomp", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="roboomp", version=__version__, lifespan=lifespan)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:

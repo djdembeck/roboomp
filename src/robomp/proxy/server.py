@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
+from robomp import __version__
 from robomp.config import Settings
 from robomp.git_ops import (
     CLONE_TIMEOUT_SECONDS,
@@ -482,7 +483,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         app.state.settings = settings
         yield
 
-    app = FastAPI(title="roboomp-gh-proxy", version="0.1.0", lifespan=lifespan, openapi_url=None)
+    app = FastAPI(title="roboomp-gh-proxy", version=__version__, lifespan=lifespan, openapi_url=None)
 
     def _request_target(request: Request) -> str:
         """Canonical signing target: `path` plus raw query string if any.

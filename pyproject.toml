@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "roboomp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted GitHub triage/fix bot driving omp --mode rpc"
 readme = "README.md"
 requires-python = ">=3.11"

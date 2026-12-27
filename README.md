@@ -62,7 +62,7 @@ On start, `entrypoint.sh` runs `robomp provision` (toolchains, gateway `models.y
 
 ```sh
 # the release wheel bundles the web console; omp-rpc is not on PyPI
-uv tool install https://github.com/stencil-hq/roboomp/releases/download/v0.1.0/roboomp-0.1.0-py3-none-any.whl \
+uv tool install https://github.com/stencil-hq/roboomp/releases/download/v0.2.0/roboomp-0.2.0-py3-none-any.whl \
   --with "omp-rpc @ git+https://github.com/can1357/oh-my-pi@main#subdirectory=sdk/python/omp-rpc"
 robomp init --repo owner/repo --stack python-uv
 cp .env.example .env              # fill in secrets
