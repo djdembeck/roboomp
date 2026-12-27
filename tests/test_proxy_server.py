@@ -15,8 +15,9 @@ import pytest
 from pydantic import SecretStr
 
 from robomp.config import Settings
-from robomp.github_client import GitHubClient
+from robomp.github_client import GitHubClient, GitHubError
 from robomp.proxy.server import create_proxy_app
+from robomp.proxy_client import GitHubProxyClient
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, sign
 from robomp.sandbox import workspace_key
 
@@ -351,6 +352,54 @@ def _hook_app(cfg: Settings, calls: list[httpx.Request]):
     app.state.github = GitHubClient(_TOKEN, transport=httpx.MockTransport(gh), webhook_secret="webhook-secret")
     app.state.settings = cfg
     return app
+
+
+async def test_deliveries_are_read_and_resent_with_the_webhook_token_only(proxy_settings: Settings) -> None:
+    url = "https://robomp.example/webhook/github"
+    cfg = proxy_settings.model_copy(update={"public_url": "https://robomp.example"})
+    big = 3861969294210367488
+    calls: list[httpx.Request] = []
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        calls.append(req)
+        if req.url.path.endswith("/hooks"):
+            return httpx.Response(200, json=[{"id": 9, "active": True, "events": [], "config": {"url": url}}])
+        if req.url.path.endswith("/hooks/9/deliveries"):
+            item = {
+                "id": big,
+                "guid": "g",
+                "delivered_at": "2026-12-27T09:00:00Z",
+                "event": "issues",
+                "status_code": 502,
+            }
+            link = '<https://api.github.com/x?per_page=100&cursor=v1_abc>; rel="next"'
+            return httpx.Response(200, json=[item], headers={"Link": link})
+        if req.url.path.endswith(f"/deliveries/{big}/attempts"):
+            return httpx.Response(202, json={})
+        return httpx.Response(404, json={"message": "unrouted"})
+
+    app = create_proxy_app(cfg)
+    app.state.settings = cfg
+    app.state.hooks = GitHubClient("hook-token", transport=httpx.MockTransport(gh))
+    client = GitHubProxyClient(
+        base_url="http://proxy.test", hmac_key=_HMAC, transport=httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    )
+
+    page = await client.list_hook_deliveries("octo/widget", url=url)
+    assert page.next_cursor == "v1_abc"
+    (item,) = page.items
+    assert (item.id, item.ok) == (big, False)
+    await client.redeliver_hook("octo/widget", url=url, delivery_id=item.id)
+    assert calls[-1].method == "POST"
+    assert {c.headers["Authorization"].split()[-1] for c in calls} == {"hook-token"}
+
+    seen = len(calls)
+    with pytest.raises(GitHubError) as other:
+        await client.redeliver_hook("octo/widget", url="https://ci.example/hook", delivery_id=1)
+    app.state.hooks = None
+    with pytest.raises(GitHubError) as unset:
+        await client.list_hook_deliveries("octo/widget", url=url)
+    assert (other.value.status, unset.value.status, len(calls)) == (403, 501, seen)
 
 
 async def test_ensure_webhook_refuses_any_url_but_the_configured_one(proxy_settings: Settings) -> None:

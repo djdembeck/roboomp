@@ -285,6 +285,8 @@ class Settings(BaseSettings):
     # Server
     bind_host: str = Field("0.0.0.0", alias="ROBOMP_BIND_HOST")
     bind_port: int = Field(8080, alias="ROBOMP_BIND_PORT")
+    # gh-proxy only, see `_ProxyEnvLoader.webhook_token`.
+    webhook_token: SecretStr | None = None
     # Base URL the forge reaches robomp at (e.g. https://robomp.example.com).
     # The console derives the webhook delivery URL (`<public_url>/webhook/github`)
     # from it to check and repair repository webhooks. Unset: those checks skip.
@@ -817,6 +819,9 @@ class _ProxyEnvLoader(BaseSettings):
     forge_api_url: str = Field("https://api.github.com", alias="ROBOMP_FORGE_API_URL")
     forge_web_url: str = Field("https://github.com", alias="ROBOMP_FORGE_WEB_URL")
     repo_allowlist_raw: str = Field("", alias="ROBOMP_REPO_ALLOWLIST")
+    # Optional: token with webhook access, used only to read and resend the
+    # deliveries of robomp's own webhook. The bot's PAT needs no such access.
+    webhook_token: SecretStr | None = Field(None, alias="ROBOMP_WEBHOOK_TOKEN")
     # Optional: with both set, the proxy may create/repair repository webhooks,
     # but only ones delivering to `<public_url>/webhook/github`.
     public_url: str | None = Field(None, alias="ROBOMP_PUBLIC_URL")
@@ -880,6 +885,9 @@ def load_proxy_settings(*config_paths: Path) -> Settings:
         config_files=paths,
         repo_allowlist_raw=loader.repo_allowlist_raw,
         github_token=loader.github_token,
+        webhook_token=loader.webhook_token
+        if loader.webhook_token and loader.webhook_token.get_secret_value()
+        else None,
         github_webhook_secret=loader.github_webhook_secret or SecretStr(""),
         public_url=(loader.public_url or "").strip() or None,
         bot_login="gh-proxy",

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -23,12 +24,25 @@ from robomp import github_events
 from robomp.config import Settings
 from robomp.db import INACTIVE_EVENT_STATES, Database, issue_key
 from robomp.github_backend import GitHubBackend
-from robomp.github_client import IssueIndexEntry, PullRequestInfo, RepoInfo, collect_pages
+from robomp.github_client import (
+    GitHubError,
+    HookDelivery,
+    IssueIndexEntry,
+    PullRequestInfo,
+    RepoInfo,
+    collect_pages,
+)
 from robomp.manual_triage import issues_opened_payload, repository_payload
+from robomp.setup_wizard import webhook_url
 from robomp.tasks import pickup_reaction_target, react_eyes
 
 log = logging.getLogger(__name__)
 _PAGE = 100
+# GitHub keeps the delivery log for three days.
+_LOG_RETENTION = timedelta(days=3)
+_RESEND_OVERLAP = timedelta(hours=1)
+# The original delivery included.
+_MAX_ATTEMPTS = 4
 # How long a webhook delivery may lag behind the issue or PR it announces.
 _MISSED_GRACE = timedelta(minutes=10)
 
@@ -121,6 +135,54 @@ async def sweep_backlog(
                 await react_eyes(github, repo, *target)
         items.append(BacklogItem(entry.number, kind, entry.title, queued=True, reason=decision.task or ""))
     return items
+
+
+async def resend_failed(*, settings: Settings, db: Database, github: GitHubBackend, repo: str) -> None:
+    """Have the forge resend webhook deliveries that failed and never got through.
+
+    Covers what leaves no gap for `recover_missed`: comments, pushes, labels.
+    Reads the delivery log back to an hour before the last check, so a resend
+    that failed too is tried again. The original guid makes a resend of
+    something that did arrive a duplicate, which is dropped. Without webhook
+    access this only logs.
+    """
+    if settings.public_url is None:
+        return
+    url = webhook_url(settings.public_url)
+    now = datetime.now(UTC)
+    checked = await asyncio.to_thread(db.resent_to, repo)
+    if checked is None:
+        # Even without access: once it is granted, failures since now are resent.
+        await asyncio.to_thread(db.set_resent_to, repo, now.isoformat())
+    since = max((datetime.fromisoformat(checked) if checked else now) - _RESEND_OVERLAP, now - _LOG_RETENTION)
+    attempts: dict[str, list[HookDelivery]] = {}
+    try:
+        cursor: str | None = None
+        while True:
+            page = await github.list_hook_deliveries(repo, url=url, cursor=cursor)
+            recent = [d for d in page.items if datetime.fromisoformat(d.delivered_at) >= since]
+            for delivery in recent:
+                attempts.setdefault(delivery.guid, []).append(delivery)
+            cursor = page.next_cursor
+            if cursor is None or len(recent) < len(page.items):
+                break
+        # Newest first in the log; oldest first keeps an issue's events in order.
+        failed = [
+            tries[0]
+            for tries in reversed(attempts.values())
+            if len(tries) < _MAX_ATTEMPTS and not any(attempt.ok for attempt in tries)
+        ]
+        for delivery in failed:
+            await github.redeliver_hook(repo, url=url, delivery_id=delivery.id)
+    except GitHubError as exc:
+        if exc.status in (403, 404, 501):
+            log.info("no access to webhook deliveries", extra={"repo": repo, "status": exc.status})
+        else:
+            log.warning("resending webhook deliveries failed", extra={"repo": repo, "err": str(exc)})
+        return
+    if failed:
+        log.warning("webhook deliveries resent", extra={"repo": repo, "events": Counter(d.event for d in failed)})
+    await asyncio.to_thread(db.set_resent_to, repo, now.isoformat())
 
 
 async def recover_missed(*, settings: Settings, db: Database, github: GitHubBackend, repo: str) -> None:

@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from robomp.backlog import recover_missed, sweep_backlog
+from robomp.backlog import recover_missed, resend_failed, sweep_backlog
 from robomp.config import Settings
 from robomp.db import Database, issue_key
-from robomp.github_client import GitHubError, IssueIndexEntry, PullRequestInfo, RepoInfo
+from robomp.github_client import (
+    GitHubError,
+    HookDelivery,
+    HookDeliveryPage,
+    IssueIndexEntry,
+    PullRequestInfo,
+    RepoInfo,
+)
 from robomp.github_events import route_with_policy
 
 REPO = "octo/widget"
@@ -199,6 +207,83 @@ async def test_recover_missed_checks_again_after_a_forge_error(settings: Setting
     await recover_missed(settings=settings, db=db, github=github, repo=REPO)
 
     assert db.get_event("backlog-octo__widget-2").state == "queued"
+
+
+class _DeliveryLog:
+    """Two-page delivery log; a resend is logged as another failed attempt unless `up`."""
+
+    def __init__(self, *tries: tuple[str, int, bool]) -> None:
+        now = datetime.now(UTC)
+        self.log = [
+            HookDelivery(
+                id=2**61 + i,
+                guid=guid,
+                delivered_at=(now - timedelta(minutes=age)).isoformat().replace("+00:00", "Z"),
+                event="issue_comment",
+                ok=ok,
+            )
+            for i, (guid, age, ok) in enumerate(sorted(tries, key=lambda t: t[1]))
+        ]
+        self.resent: list[str] = []
+        self.up = False
+
+    async def list_hook_deliveries(self, repo: str, *, url: str, cursor: str | None = None) -> HookDeliveryPage:
+        assert url == "https://robomp.example/webhook/github"
+        half = len(self.log) // 2
+        return HookDeliveryPage(tuple(self.log[half:] if cursor else self.log[:half]), None if cursor else "p2")
+
+    async def redeliver_hook(self, repo: str, *, url: str, delivery_id: int) -> None:
+        old = next(d for d in self.log if d.id == delivery_id)
+        self.resent.append(old.guid)
+        at = datetime.now(UTC).isoformat()
+        self.log.insert(0, replace(old, id=delivery_id + 1000, delivered_at=at, ok=self.up))
+
+
+async def test_resend_failed_resends_only_what_never_got_through(settings: Settings, db: Database) -> None:
+    settings.public_url = "https://robomp.example"
+    db.set_issue_index_watermark(REPO, "2026-01-01T00:00:00Z")
+    db.set_resent_to(REPO, (datetime.now(UTC) - timedelta(hours=2)).isoformat())
+    log = _DeliveryLog(
+        ("late", 5, False),
+        ("fine", 20, True),
+        ("recovered", 30, True),
+        ("recovered", 40, False),
+        ("early", 100, False),
+        ("before-last-check", 200, False),
+    )
+    log.up = True
+
+    await resend_failed(settings=settings, db=db, github=log, repo=REPO)  # type: ignore[arg-type]
+    assert log.resent == ["early", "late"]
+
+    await resend_failed(settings=settings, db=db, github=log, repo=REPO)  # type: ignore[arg-type]
+    assert log.resent == ["early", "late"]
+
+
+async def test_resend_failed_gives_up_on_a_delivery_that_keeps_failing(settings: Settings, db: Database) -> None:
+    settings.public_url = "https://robomp.example"
+    db.set_issue_index_watermark(REPO, "2026-01-01T00:00:00Z")
+    log = _DeliveryLog(("rejected", 5, False), ("fine", 6, True))
+
+    for _ in range(6):
+        await resend_failed(settings=settings, db=db, github=log, repo=REPO)  # type: ignore[arg-type]
+
+    assert log.resent == ["rejected"] * 3
+
+
+async def test_resend_failed_without_access_checks_the_same_period_later(settings: Settings, db: Database) -> None:
+    settings.public_url = "https://robomp.example"
+    db.set_issue_index_watermark(REPO, "2026-01-01T00:00:00Z")
+    checked = (datetime.now(UTC) - timedelta(hours=5)).isoformat()
+    db.set_resent_to(REPO, checked)
+
+    class _NoAccess:
+        async def list_hook_deliveries(self, repo: str, *, url: str, cursor: str | None = None) -> HookDeliveryPage:
+            raise GitHubError(501, "gh-proxy has no ROBOMP_WEBHOOK_TOKEN")
+
+    await resend_failed(settings=settings, db=db, github=_NoAccess(), repo=REPO)  # type: ignore[arg-type]
+
+    assert db.resent_to(REPO) == checked
 
 
 async def test_dry_run_writes_nothing(settings: Settings, db: Database) -> None:

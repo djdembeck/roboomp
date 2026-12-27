@@ -164,6 +164,25 @@ class HookInfo:
 
 
 @dataclass(slots=True, frozen=True)
+class HookDelivery:
+    """One attempt to deliver an event; a resend is another one with the same `guid`."""
+
+    id: int
+    guid: str
+    delivered_at: str
+    event: str
+    ok: bool
+
+
+@dataclass(slots=True, frozen=True)
+class HookDeliveryPage:
+    """Deliveries newest first; `next_cursor` is None on the last page."""
+
+    items: tuple[HookDelivery, ...]
+    next_cursor: str | None
+
+
+@dataclass(slots=True, frozen=True)
 class RepoInvitation:
     """A pending collaborator invitation addressed to the authenticated account."""
 
@@ -1158,6 +1177,43 @@ class GitHubClient:
         """Repository webhooks (needs admin on the repo)."""
         data = await self.request("GET", f"/repos/{repo}/hooks", params={"per_page": 100})
         return [_hook_from_payload(item) for item in data or []]
+
+    async def list_hook_deliveries(self, repo: str, *, url: str, cursor: str | None = None) -> HookDeliveryPage:
+        """A page of what the webhook delivering to `url` sent lately (needs admin on the repo)."""
+        path = f"/repos/{repo}/hooks/{await self._hook_id(repo, url)}/deliveries"
+        params = {"per_page": "100", **({"cursor": cursor} if cursor is not None else {})}
+        try:
+            async with self._async_client() as client:
+                resp = await client.get(path, params=params)
+        except httpx.HTTPError as exc:
+            raise GitHubError(502, f"listing webhook deliveries failed: {exc}") from exc
+        if resp.status_code >= 400:
+            raise GitHubError(resp.status_code, resp.text[:300])
+        following = resp.links.get("next", {}).get("url")
+        return HookDeliveryPage(
+            items=tuple(
+                HookDelivery(
+                    id=int(item["id"]),
+                    guid=str(item["guid"]),
+                    delivered_at=str(item["delivered_at"]),
+                    event=str(item.get("event") or ""),
+                    ok=200 <= int(item.get("status_code") or 0) < 400,
+                )
+                for item in resp.json()
+            ),
+            next_cursor=httpx.URL(following).params.get("cursor") if following else None,
+        )
+
+    async def redeliver_hook(self, repo: str, *, url: str, delivery_id: int) -> None:
+        """Send one delivery of the webhook at `url` again, under its original guid."""
+        hook_id = await self._hook_id(repo, url)
+        await self.request("POST", f"/repos/{repo}/hooks/{hook_id}/deliveries/{delivery_id}/attempts")
+
+    async def _hook_id(self, repo: str, url: str) -> int:
+        hook = next((hook for hook in await self.list_hooks(repo) if hook.url == url), None)
+        if hook is None:
+            raise GitHubError(404, f"no webhook on {repo} delivers to {url}")
+        return hook.id
 
     async def upsert_hook(
         self, repo: str, *, url: str, secret: str, events: tuple[str, ...], hook_id: int | None = None

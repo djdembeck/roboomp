@@ -13,6 +13,7 @@ from typing import Any, Literal, Protocol
 
 from robomp.github_client import (
     CommentInfo,
+    HookDeliveryPage,
     HookInfo,
     IssueIndexEntry,
     IssueInfo,
@@ -86,6 +87,14 @@ class GitHubBackend(Protocol):
         """Repository webhooks: url, events, active and last delivery only (never the secret)."""
 
     async def list_repo_invitations(self) -> list[RepoInvitation]: ...
+
+    async def list_hook_deliveries(self, repo: str, *, url: str, cursor: str | None = None) -> HookDeliveryPage:
+        """A page of the delivery log of robomp's webhook, newest first; 501 without webhook access in proxy mode."""
+        ...
+
+    async def redeliver_hook(self, repo: str, *, url: str, delivery_id: int) -> None:
+        """Send one logged delivery again, under its original guid."""
+        ...
 
     async def ensure_webhook(self, repo: str, *, url: str) -> HookInfo:
         """Create or repair robomp's webhook delivering to `url` (the proxy accepts only its configured URL)."""

@@ -487,6 +487,15 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             platform=settings.forge_platform,
             webhook_secret=settings.github_webhook_secret.get_secret_value() or None,
         )
+        app.state.hooks = (
+            GitHubClient(
+                settings.webhook_token.get_secret_value(),
+                base_url=settings.forge_api_url,
+                platform=settings.forge_platform,
+            )
+            if settings.webhook_token is not None
+            else None
+        )
         app.state.settings = settings
         yield
 
@@ -805,6 +814,28 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(hook) for hook in hooks if hook.url == configured]})
 
+    def _delivery_client(request: Request, url: str) -> GitHubClient:
+        """Client for robomp's own webhook, or the refusal: no access, or someone else's hook."""
+        client: GitHubClient | None = request.app.state.hooks
+        if client is None:
+            raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "gh-proxy has no ROBOMP_WEBHOOK_TOKEN")
+        configured = _public_webhook_url(settings)
+        if configured is None or url != configured:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, f"webhook url must be {configured}")
+        return client
+
+    @app.get("/gh/v1/hook_deliveries")
+    async def list_hook_deliveries(request: Request, repo: str, url: str, cursor: str | None = None) -> JSONResponse:
+        """A page of the delivery log of the proxy's configured webhook."""
+        await _authenticate(request)
+        _validate_repo_name(repo)
+        _enforce_repo_allowlist(settings, repo)
+        try:
+            page = await _delivery_client(request, url).list_hook_deliveries(repo, url=url, cursor=cursor)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"items": [_serialize(item) for item in page.items], "next_cursor": page.next_cursor})
+
     @app.get("/gh/v1/repo_invitations")
     async def list_repo_invitations(request: Request) -> JSONResponse:
         await _authenticate(request)
@@ -852,6 +883,22 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(hook))
+
+    @app.post("/gh/v1/redeliver_hook")
+    async def redeliver_hook(request: Request) -> JSONResponse:
+        """Resend one delivery of the proxy's configured webhook."""
+        data = await _json_body(request)
+        repo = _require_str(data.get("repo"), "repo")
+        _validate_repo_name(repo)
+        url = _require_str(data.get("url"), "url")
+        delivery_id = data.get("delivery_id")
+        if not isinstance(delivery_id, int):
+            raise HTTPException(400, "delivery_id must be an integer")
+        try:
+            await _delivery_client(request, url).redeliver_hook(repo, url=url, delivery_id=delivery_id)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"resent": delivery_id})
 
     @app.post("/gh/v1/accept_invitation")
     async def accept_invitation(request: Request) -> JSONResponse:

@@ -26,6 +26,8 @@ from robomp.git_ops import GitCommandError, HeadDriftError, PushResult
 from robomp.github_client import (
     CommentInfo,
     GitHubError,
+    HookDelivery,
+    HookDeliveryPage,
     HookInfo,
     HookResponse,
     IssueIndexEntry,
@@ -325,6 +327,18 @@ class GitHubProxyClient:
             for item in items
             if isinstance(item, dict)
         ]
+
+    async def list_hook_deliveries(self, repo: str, *, url: str, cursor: str | None = None) -> HookDeliveryPage:
+        params = {"repo": repo, "url": url, **({"cursor": cursor} if cursor is not None else {})}
+        data = await self._request("GET", "/gh/v1/hook_deliveries", params=params)
+        return HookDeliveryPage(
+            items=tuple(HookDelivery(**item) for item in data["items"]), next_cursor=data["next_cursor"]
+        )
+
+    async def redeliver_hook(self, repo: str, *, url: str, delivery_id: int) -> None:
+        await self._request(
+            "POST", "/gh/v1/redeliver_hook", json_body={"repo": repo, "url": url, "delivery_id": delivery_id}
+        )
 
     async def ensure_webhook(self, repo: str, *, url: str) -> HookInfo:
         data = await self._request("POST", "/gh/v1/ensure_webhook", json_body={"repo": repo, "url": url})

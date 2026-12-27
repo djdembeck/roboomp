@@ -209,7 +209,8 @@ END;
 CREATE TABLE IF NOT EXISTS issue_index_sync (
   repo        TEXT PRIMARY KEY,
   last_synced TEXT NOT NULL,
-  scanned_to  INTEGER
+  scanned_to  INTEGER,
+  resent_to   TEXT
 );
 """
 
@@ -526,8 +527,11 @@ class Database:
         issue_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(issues)").fetchall()}
         if "classification" not in issue_cols:
             self._conn.execute("ALTER TABLE issues ADD COLUMN classification TEXT")
-        if "scanned_to" not in {row[1] for row in self._conn.execute("PRAGMA table_info(issue_index_sync)")}:
+        sync_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(issue_index_sync)")}
+        if "scanned_to" not in sync_cols:
             self._conn.execute("ALTER TABLE issue_index_sync ADD COLUMN scanned_to INTEGER")
+        if "resent_to" not in sync_cols:
+            self._conn.execute("ALTER TABLE issue_index_sync ADD COLUMN resent_to TEXT")
         event_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(events)").fetchall()}
         if "model" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN model TEXT")
@@ -2157,6 +2161,16 @@ class Database:
                 (repo, row["scanned_to"], upto),
             ).fetchall()
         return max(upto, row["scanned_to"]), [int(r["number"]) for r in rows]
+
+    def resent_to(self, repo: str) -> str | None:
+        """Time up to which every failed webhook delivery of `repo` was dealt with, if ever checked."""
+        with self._lock:
+            row = self._conn.execute("SELECT resent_to FROM issue_index_sync WHERE repo = ?", (repo,)).fetchone()
+        return None if row is None else row["resent_to"]
+
+    def set_resent_to(self, repo: str, time: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE issue_index_sync SET resent_to = ? WHERE repo = ?", (time, repo))
 
     def set_scanned_number(self, repo: str, number: int) -> None:
         """Record that every number of `repo` up to `number` was checked for a missed delivery."""
