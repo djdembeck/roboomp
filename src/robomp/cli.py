@@ -482,9 +482,11 @@ async def _warm_repo(
             host_tools.build_missing_artifact_caches, bindings, artifact_cache=cache, force_build_on_miss=True
         )
     finally:
-        _reap_slot(slot_uid)
-        if slot_uid is not None:
-            sandbox.close_workspaces(slot_uid)
+        try:
+            _reap_slot(slot_uid)
+        finally:
+            if slot_uid is not None:
+                sandbox.close_workspaces(slot_uid)
 
 
 @cache_group.command("warm")

@@ -69,7 +69,7 @@ recipe = "bun-install"
 timeout = 600
 
 # The Cargo registry and rustup toolchain are safe to share across slots (cargo
-# and rustup lock them; provisioned group-writable under /data/cache). Build
+# and rustup lock them; under /data/cache, closed to contributors' PRs). Build
 # output is per slot: build scripts chmod files they rewrite, which fails on
 # another slot UID's files.
 [[profiles.oh-my-pi.workspace.shared_caches]]

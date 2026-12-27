@@ -373,26 +373,23 @@ async def test_failed_slot_cleanup_frees_issue_and_lane(
     async def _done(row: EventRow, *, slot_uid: int | None = None) -> None:
         db.mark_event(row.delivery_id, "done")
 
-    broken = True
-
     def _emfile(slot_uid: int | None) -> None:
-        if broken:
-            raise OSError(24, "Too many open files")
+        raise OSError(24, "Too many open files")
 
     monkeypatch.setattr(pool, "_dispatch_and_mark", _done)
     monkeypatch.setattr("robomp.queue._reap_slot", _emfile)
-    monkeypatch.setattr("robomp.slot_pool._CLEANUP_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr("robomp.slot_pool._RECYCLE_RETRY_SECONDS", 0.01)
     first = await pool._claim_next_unique()
     assert first is not None and first.delivery_id == "run"
     await pool._run_event(first)
 
     follow_up = await pool._claim_next_unique()
     assert follow_up is not None and follow_up.delivery_id == "cleanup"
-    # The next task must not share the slot with what is left of this one.
+    # The slot itself is withheld until its cleanup works.
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(pool._slot_pool.acquire(), timeout=0.1)
-    broken = False
-    assert await asyncio.wait_for(pool._slot_pool.acquire(), timeout=2) == 2001
+    monkeypatch.setattr("robomp.queue._reap_slot", lambda _uid: None)
+    assert await asyncio.wait_for(pool._slot_pool.acquire(), timeout=1) == 2001
 
 
 @pytest.mark.asyncio

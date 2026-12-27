@@ -40,6 +40,7 @@ from robomp.sandbox import (
     _safe_directory_env,
     _slot_permissions_active,
     _slot_subprocess_kwargs,
+    is_pr_head_branch,
     rename_workspace_branch,
     validate_branch_slug,
     write_as_slot,
@@ -306,7 +307,11 @@ def _run_repo_command(
         text=True,
         timeout=timeout,
         env=env,
-        **_slot_subprocess_kwargs(bindings.slot_uid, slot_group=_slot_group(bindings)),
+        **_slot_subprocess_kwargs(
+            bindings.slot_uid,
+            slot_group=_slot_group(bindings),
+            caches=not is_pr_head_branch(bindings.workspace.branch),
+        ),
     )
 
 

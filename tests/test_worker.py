@@ -8,6 +8,7 @@ whether the workspace's omp session directory already holds a JSONL transcript.
 from __future__ import annotations
 
 import asyncio
+import os
 import stat
 import subprocess
 import threading
@@ -24,6 +25,7 @@ from robomp.config import Settings, load_settings
 from robomp.git_ops import DirtyState
 from robomp.github_client import PullRequestInfo
 from robomp.repo_config import ArtifactCacheSpec, PrivateCacheSpec, RepoProfile, TriageConfig, WorkspaceConfig
+from robomp.sandbox import _resolve_cache_gid
 
 
 class _FakeRpcClient:
@@ -215,8 +217,19 @@ def _reset_fake() -> None:
     _FakeRpcClient.instances.clear()
 
 
+def _install_omp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "bin", help_text: str) -> Path:
+    """Put an `omp` whose `--help` prints `help_text` first on PATH."""
+    omp = tmp_path / name / "omp"
+    omp.parent.mkdir()
+    omp.write_text(f"#!/bin/sh\necho '{help_text}'\n", encoding="utf-8")
+    omp.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{omp.parent}{os.pathsep}{os.environ['PATH']}")
+    return omp
+
+
 @pytest.fixture(autouse=True)
 def _patch_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _install_omp(tmp_path, monkeypatch, help_text="  --untrusted-project  Ignore project configuration")
     monkeypatch.setattr("robomp.worker.RpcClient", _FakeRpcClient)
     monkeypatch.setattr("robomp.worker._AGENT_HOME_STAGE", tmp_path / "missing-agent-home-stage")
     monkeypatch.setattr("robomp.worker.host_tools.build", lambda _b: ())
@@ -514,6 +527,53 @@ def test_run_rpc_applies_repo_agent_overrides_and_gateway_env(
     assert kwargs["env"]["OMP_AUTH_BROKER_TOKEN"] == "broker-secret"
 
 
+def _run_blocking(inputs: worker.TaskInputs, bindings: SimpleNamespace, *, task_kind: str = "triage_issue") -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(inputs, task_kind=task_kind, prompt="x", loop=loop, bindings=bindings)  # type: ignore[arg-type]
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("task_kind", ["review_pr", "handle_comment"])
+def test_contributor_checkout_cannot_configure_omp(tmp_path: Path, settings: Settings, task_kind: str) -> None:
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    inputs.workspace.branch = "review/pr-1"
+    _run_blocking(inputs, bindings, task_kind=task_kind)
+    kwargs = _FakeRpcClient.instances[0].kwargs
+    assert kwargs["extra_args"] == ("--no-extensions", f"--cwd={inputs.workspace.repo_dir}", "--untrusted-project")
+    assert kwargs["executable"] == str(tmp_path / "bin" / "omp")
+    cwd: Path = kwargs["cwd"]
+    assert not cwd.is_relative_to(settings.workspace_root) and not cwd.is_relative_to(inputs.workspace.root)
+    assert cwd.stat().st_mode & 0o777 == 0o755
+    assert list(cwd.iterdir()) == []
+
+
+def test_review_refuses_a_launch_directory_with_content(tmp_path: Path, settings: Settings) -> None:
+    launch_dir = settings.workspace_root.parent / "empty-cwd"
+    launch_dir.mkdir()
+    (launch_dir / ".env").write_text("X=1\n", encoding="utf-8")
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    with pytest.raises(RuntimeError, match="empty-cwd"):
+        _run_blocking(inputs, bindings, task_kind="review_pr")
+    assert _FakeRpcClient.instances == []
+
+
+def test_omp_without_untrusted_project_flag_blocks_reviews_only(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_omp(tmp_path, monkeypatch, name="old-bin", help_text="  --no-extensions")
+    bootstrapped: list[object] = []
+    monkeypatch.setattr("robomp.worker.host_tools.bootstrap_workspace", bootstrapped.append)
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    with pytest.raises(RuntimeError, match="does not support --untrusted-project"):
+        _run_blocking(inputs, bindings, task_kind="review_pr")
+    assert _FakeRpcClient.instances == []
+    assert bootstrapped == []
+    _run_blocking(inputs, bindings)
+    assert len(_FakeRpcClient.instances) == 1
+
+
 @pytest.mark.asyncio
 async def test_run_rpc_omits_continue_when_session_empty(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
@@ -757,7 +817,7 @@ async def test_run_rpc_passes_slot_uid_user_slot_group_and_omp_extra_group(
     client_kwargs = _FakeRpcClient.instances[0].kwargs
     assert client_kwargs["user"] == 2001
     assert client_kwargs["group"] == 2001
-    assert client_kwargs["extra_groups"] == ["omp"]
+    assert client_kwargs["extra_groups"] == ["omp", _resolve_cache_gid("omp")]
 
 
 @pytest.mark.asyncio

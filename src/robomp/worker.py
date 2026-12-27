@@ -36,7 +36,7 @@ from omp_rpc import (
     ToolExecutionStartEvent,
 )
 
-from robomp import blame, host_tools, notes, persona, pragmas
+from robomp import agent_launch, blame, host_tools, notes, persona, pragmas
 from robomp.artifact_cache import ArtifactCache
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
@@ -49,7 +49,14 @@ from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings,
 from robomp.issue_index import duplicate_candidates
 from robomp.provision import gateway_env
 from robomp.repo_config import RepoProfile
-from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
+from robomp.sandbox import (
+    GitTransport,
+    Workspace,
+    _prepare_slot_runtime_env,
+    _resolve_cache_gid,
+    _safe_directory_env,
+    is_pr_head_branch,
+)
 from robomp.steering import Speaker
 
 log = logging.getLogger(__name__)
@@ -675,6 +682,12 @@ def _run_rpc_blocking(
 ) -> str | None:
     """Run a full RPC turn synchronously. Returns final assistant text (or None)."""
     settings = inputs.settings
+    untrusted = _is_pr_head_checkout(task_kind, inputs.workspace)
+    # Checked before anything of the contributor's runs. Launching the probed
+    # path keeps a slot-writable toolchain directory from supplying another omp.
+    omp_command = (
+        agent_launch.require_untrusted_project_support(settings.omp_command) if untrusted else settings.omp_command
+    )
 
     tools_called: set[str] = set()
     custom_tools = host_tools.build(bindings)
@@ -758,12 +771,20 @@ def _run_rpc_blocking(
     # now, so the agent starts with warm outputs; failures are logged only.
     # A PR-head checkout builds contributor code, so it never writes the cache.
     # Light runs mostly read code; the build waits until one needs a regular slot.
-    if not inputs.light and not _is_pr_head_checkout(task_kind, inputs.workspace):
+    if not inputs.light and not untrusted:
         host_tools.build_missing_artifact_caches(bindings, artifact_cache=inputs.artifact_cache)
     resuming = _has_prior_session(bindings.workspace.session_dir)
     # The worktree can hold a fork's PR, whose `.omp/extensions` would run
     # inside the agent process and could issue host tool calls itself.
     extra_args: tuple[str, ...] = ("--no-extensions", *(("--continue",) if resuming else ()))
+    launch_dir = bindings.workspace.repo_dir
+    session_dir = bindings.workspace.session_dir
+    if untrusted:
+        # Nor may the PR configure omp through MCP servers, settings, system
+        # prompts, rules, skills or context files.
+        launch_dir = agent_launch.trusted_launch_dir(settings)
+        session_dir = session_dir.absolute()
+        extra_args += (f"--cwd={bindings.workspace.repo_dir.absolute()}", agent_launch.UNTRUSTED_PROJECT_FLAG)
     log.info(
         "rpc_resume",
         extra={
@@ -832,9 +853,9 @@ def _run_rpc_blocking(
         )
 
     with RpcClient(
-        executable=settings.omp_command,
-        cwd=bindings.workspace.repo_dir,
-        session_dir=bindings.workspace.session_dir,
+        executable=omp_command,
+        cwd=launch_dir,
+        session_dir=session_dir,
         env=rpc_env,
         no_session=False,
         no_title=True,
@@ -849,7 +870,11 @@ def _run_rpc_blocking(
         extra_args=extra_args,
         user=inputs.slot_uid,
         group=inputs.slot_uid if inputs.slot_uid is not None else None,
-        extra_groups=[settings.slot_group] if inputs.slot_uid is not None else None,
+        extra_groups=(
+            [settings.slot_group, *(() if untrusted else (_resolve_cache_gid(settings.slot_group),))]
+            if inputs.slot_uid is not None
+            else None
+        ),
     ) as client:
         # Arm cancellation: from this point the API can kill the omp subprocess
         # out from under us, which makes `prompt_and_wait` raise an `RpcError`
@@ -1135,7 +1160,7 @@ def _is_pr_head_checkout(task_kind: str, workspace: Workspace) -> bool:
     be written to the shared artifact cache, where default-branch workspaces
     would reuse it.
     """
-    return task_kind == "review_pr" or workspace.branch.startswith("review/pr-")
+    return task_kind == "review_pr" or is_pr_head_branch(workspace.branch)
 
 
 def _task_profile(inputs: TaskInputs) -> RepoProfile:

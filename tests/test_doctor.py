@@ -31,11 +31,11 @@ enabled = false
 """
 
 
-def _fake_omp(tmp_path: Path, *, exit_code: int = 0) -> Path:
+def _fake_omp(tmp_path: Path, *, exit_code: int = 0, help_text: str = "--untrusted-project") -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     script = bin_dir / "omp"
-    script.write_text(f"#!/bin/sh\necho 'omp 9.9.9'\nexit {exit_code}\n", encoding="utf-8")
+    script.write_text(f"#!/bin/sh\necho 'omp 9.9.9'\necho '{help_text}'\nexit {exit_code}\n", encoding="utf-8")
     script.chmod(0o755)
     return bin_dir
 
@@ -116,6 +116,18 @@ async def test_missing_omp_is_an_error(env: dict[str, str], monkeypatch: pytest.
     report = await run_doctor(cfg, environ=_environ(tmp_path, GW_TOKEN="secret"))
     assert not report.ok
     assert _by_name(report)["omp"][0] == "error"
+
+
+async def test_omp_without_untrusted_project_flag_is_an_error(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = _settings(monkeypatch, tmp_path)
+    environ = _environ(tmp_path, GW_TOKEN="t")
+    _fake_omp(tmp_path, help_text="--no-extensions")
+    checks = _by_name(await run_doctor(settings, environ=environ))
+    assert checks["omp"][0] == "ok"
+    status, detail = checks["omp:untrusted-project"]
+    assert status == "error" and "--untrusted-project" in detail
 
 
 async def test_failing_omp_version_is_an_error(

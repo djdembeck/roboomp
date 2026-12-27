@@ -5,29 +5,40 @@ import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
-from robomp import git_ops, host_tools
+from robomp import git_ops, host_tools, provision
 from robomp.artifact_cache import ArtifactCache
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.db import Database
 from robomp.git_ops import pool_identity
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IssueInfo, RepoInfo
-from robomp.repo_config import ArtifactCacheSpec, GateSpec, PrivateCacheSpec, RepoProfile, WorkspaceConfig
+from robomp.repo_config import (
+    ArtifactCacheSpec,
+    GateSpec,
+    PrivateCacheSpec,
+    RepoProfile,
+    SharedCacheSpec,
+    WorkspaceConfig,
+)
 from robomp.sandbox import (
     LocalGitTransport,
     SandboxManager,
     Workspace,
     _reap_slot,
+    _resolve_cache_gid,
     _slot_pids,
     _slot_subprocess_kwargs,
     pool_path,
@@ -545,6 +556,64 @@ def test_a_reused_slot_cannot_enter_its_earlier_workspaces(slot_tmp_path: Path, 
     SandboxManager(workspaces).close_workspaces(_SLOT_ONE)
     assert not can_enter(done, _SLOT_ONE)
     assert can_enter(running, _SLOT_TWO)
+
+
+def _as_slot(script: str, **identity: Any) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["sh", "-c", script], cwd="/", capture_output=True, text=True, check=False, **identity)
+
+
+def test_a_reaped_slot_leaves_nothing_in_shared_directories() -> None:
+    _require_linux_root()
+    name = f"robomp-e2e-{os.getpid()}"
+    roots = [root for root in ("/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/dev/mqueue") if Path(root).is_dir()]
+    left = [Path(root) / name for root in roots]
+    for path in left:
+        assert _as_slot(f"touch {path}", **_slot_subprocess_kwargs(_SLOT_ONE)).returncode == 0, path
+    with subprocess.Popen(["sleep", "60"], **_slot_subprocess_kwargs(_SLOT_ONE)) as straggler:
+        _reap_slot(_SLOT_ONE)
+        assert straggler.wait(timeout=5) == -signal.SIGKILL
+    assert [path for path in left if path.exists()] == []
+
+
+def test_contributor_pull_requests_cannot_reach_shared_caches(slot_tmp_path: Path, upstream_repo: Path) -> None:
+    """Trusted runs execute the toolchains and build output in there."""
+    _require_linux_root()
+    shared, per_slot = slot_tmp_path / "cargo", slot_tmp_path / "target"
+    specs = (
+        SharedCacheSpec(name="cargo", path=str(shared), env="CARGO_HOME"),
+        SharedCacheSpec(name="target", path=str(per_slot), env="CARGO_TARGET_DIR", per_slot=True),
+    )
+    config = WorkspaceConfig(shared_caches=specs)
+    cache_gid = _resolve_cache_gid()
+    for path in (shared, per_slot):
+        path.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(provision.grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=cache_gid))
+        provision._share_with_slots(shared, "omp-cache")
+        provision._provision_slot_dirs(specs[1], [_SLOT_ONE], "omp-cache")
+    workspaces = slot_tmp_path / "workspaces"
+    workspace = _ensure_workspace(workspaces, upstream_repo, number=701, slot_uid=_SLOT_ONE)
+
+    def write(text: str, *targets: str) -> int:
+        """Write to `targets` with the env and groups of a run on `workspace`."""
+        bindings = _bindings(
+            db=cast(Database, None),
+            tool_loop=cast(asyncio.AbstractEventLoop, None),
+            workspace=workspace,
+            upstream=upstream_repo,
+            slot_uid=_SLOT_ONE,
+        )
+        bindings = replace(bindings, repo_profile=_PROFILE.model_copy(update={"workspace": config}))
+        script = " && ".join(f'echo {text} > "{target}/tool"' for target in targets)
+        return host_tools._run_repo_command(bindings, ["sh", "-c", script]).returncode
+
+    assert write("trusted", "$CARGO_HOME", "$CARGO_TARGET_DIR") == 0
+    workspace.branch = "review/pr-701"
+    assert write("private", "$CARGO_HOME", "$CARGO_TARGET_DIR") == 0
+    # The same uid owns both files.
+    for target in (shared, per_slot / f"slot-{_SLOT_ONE}"):
+        assert write("evil", str(target)) != 0
+        assert (target / "tool").read_text(encoding="utf-8") == "trusted\n"
 
 
 def test_slot_cannot_reach_the_pool_user(slot_tmp_path: Path, upstream_repo: Path) -> None:

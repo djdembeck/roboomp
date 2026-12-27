@@ -5,6 +5,7 @@ import os
 import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -221,21 +222,21 @@ def test_per_slot_cache_gets_a_private_directory_per_slot(
     monkeypatch.setenv("ROBOMP_SLOT_UID_BASE", "3001")
     settings = load_settings(config)
     owners: dict[str, tuple[int, int]] = {}
-    group_shared: list[Path] = []
+    group_shared: list[tuple[Path, str]] = []
     monkeypatch.setattr(provision, "_is_root", lambda: True)
-    monkeypatch.setattr(provision, "_share_with_slots", lambda path, group: group_shared.append(path))
+    monkeypatch.setattr(provision.grp, "getgrnam", {"omp-cache": SimpleNamespace(gr_gid=3000)}.__getitem__)
+    monkeypatch.setattr(provision, "_share_with_slots", lambda path, group: group_shared.append((path, group)))
     monkeypatch.setattr(provision.os, "chown", lambda path, uid, gid: owners.update({str(path): (uid, gid)}))
 
     provision._provision_shared_caches(settings, settings.manifests, {}, dry_run=False)
 
-    assert group_shared == [registry]
+    assert group_shared == [(registry, "omp-cache")]
     assert owners == {
-        str(target): (0, 0),
-        str(target / "slot-3001"): (3001, 3001),
-        str(target / "slot-3002"): (3002, 3002),
+        str(target): (0, 3000),
+        **{str(target / f"slot-{uid}"): (uid, uid) for uid in settings.slot_uids},
     }
     # Slots reach their own directory but cannot add, rename or read another's.
-    assert target.stat().st_mode & 0o777 == 0o755
+    assert target.stat().st_mode & 0o777 == 0o750
     assert (target / "slot-3001").stat().st_mode & 0o777 == 0o700
 
 

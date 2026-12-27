@@ -232,7 +232,7 @@ def test_run_repo_command_uses_slot_identity_kwargs(
     monkeypatch.setattr(
         host_tools,
         "_slot_subprocess_kwargs",
-        lambda uid, *, slot_group: {"user": uid, "group": uid, "extra_groups": [2000], "umask": 0o002},
+        lambda uid, *, slot_group, caches: {"user": uid, "group": uid, "extra_groups": [2000], "umask": 0o002},
     )
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:

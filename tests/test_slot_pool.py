@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
+from robomp import slot_pool
 from robomp.slot_pool import SlotPool
 
 
@@ -39,6 +41,34 @@ async def test_double_release_rejected() -> None:
 def test_duplicate_slots_rejected() -> None:
     with pytest.raises(ValueError, match="unique"):
         SlotPool([2001, 2001])
+
+
+@pytest.mark.asyncio
+async def test_cancelled_recycle_still_retries_a_failed_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(slot_pool, "_RECYCLE_RETRY_SECONDS", 0.01)
+    pool = SlotPool([2001])
+    uid = await pool.acquire()
+    started, finish = threading.Event(), threading.Event()
+    attempts: list[int] = []
+
+    def clean(slot_uid: int) -> None:
+        attempts.append(slot_uid)
+        started.set()
+        assert finish.wait(5)
+        if len(attempts) < 3:
+            raise RuntimeError("process will not die")
+
+    caller = asyncio.create_task(pool.recycle(uid, clean))
+    await asyncio.to_thread(started.wait, 5)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(pool.acquire(), timeout=0.05)
+
+    finish.set()
+    assert await asyncio.wait_for(pool.acquire(), timeout=2) == 2001
+    assert attempts == [2001] * 3
 
 
 @pytest.mark.asyncio

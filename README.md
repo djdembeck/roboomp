@@ -81,7 +81,7 @@ The shipped `docker-compose.yml` runs two hardened containers:
 - **`robomp`** — orchestrator + agents. Holds no forge token: every API call and git push goes through the proxy, signed with `ROBOMP_GH_PROXY_HMAC_KEY`.
 - **`gh-proxy`** — the only container with the PAT (`python -m robomp.proxy`); exposed only on the internal network. It pushes only to `<branch_prefix>/…` branches (`[pr_template]`, default `farm`), and to the release branch and tag only when `[release] enabled = true`.
 
-Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state. Every checkout is a repository of its own on top of a shared clone that agents can only read; a push copies its commits into that clone, which is where the proxy pushes from. Agents run with `--no-extensions`: a pull request's own `.omp/extensions` never load. State lives in the `robomp_data` volume (`/data`).
+Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state. Every checkout is a repository of its own on top of a shared clone that agents can only read; a push copies its commits into that clone, which is where the proxy pushes from. Agents run with `--no-extensions`: a pull request's own `.omp/extensions` never load. On a contributor's pull request omp also starts outside the checkout with `--untrusted-project`, so none of the PR's MCP servers, settings, system prompts, rules, skills or context files load either. That needs an omp release newer than 19.8.14; with an older one PR reviews fail, and `robomp doctor` says so. State lives in the `robomp_data` volume (`/data`).
 
 Target-repo toolchains are declared in `[toolchains]` and installed by `robomp provision`; no derived image is needed. Use the `:dev` image when native headers are required. Releases are published to GHCR by `.github/workflows/release.yml`; `docker-compose.dist.yml` consumes the published image, `docker-compose.yml` builds locally.
 
@@ -187,7 +187,7 @@ Read-only gates (`mutates = false`) block publishing on failure. The agent may p
 
 `[workspace]` also takes:
 
-- `shared_caches = [{ name, path, env }]` — host directory shared across workspaces, exported via `env`. Add `per_slot = true` for Cargo's target directory and other tools that chmod files they rewrite: each agent slot gets its own `slot-<uid>` subdirectory, at the cost of one copy per slot on disk.
+- `shared_caches = [{ name, path, env }]` — host directory shared across workspaces, exported via `env`. Add `per_slot = true` for Cargo's target directory and other tools that chmod files they rewrite: each agent slot gets its own `slot-<uid>` subdirectory, at the cost of one copy per slot on disk. Later runs execute what is in these directories, so runs on a contributor's pull request cannot enter them and start from empty ones in their own workspace. Older versions let them write here: after upgrading, stop roboomp and empty the shared cache directories once.
 - `private_caches = [{ name, relpath, env }]` — per-workspace directory (safe across UID slots).
 - `reclaim_dirs` / `reclaim_max_depth` — directories deleted when a workspace is released.
 - `env` — extra environment for bootstrap, gates and the agent.

@@ -416,6 +416,11 @@ def _slot_git(
     return proc.stdout
 
 
+def is_pr_head_branch(branch: str) -> bool:
+    """Whether `branch` is the name `ensure_workspace` gives a contributor's PR head, whose code is untrusted."""
+    return branch.startswith("review/pr-")
+
+
 _FALLBACK_SLOT_GID = 2000
 
 
@@ -427,11 +432,20 @@ def _resolve_slot_gid(slot_group: str = "omp") -> int:
         return _FALLBACK_SLOT_GID
 
 
+def _resolve_cache_gid(slot_group: str = "omp") -> int:
+    """GID of `<slot_group>-cache`, or the one next below the slot group's when absent.
+
+    It opens the shared tool caches. Trusted runs execute what is in there, so
+    a process working on a contributor's PR never gets it.
+    """
+    try:
+        return grp.getgrnam(f"{slot_group}-cache").gr_gid
+    except KeyError:
+        return _resolve_slot_gid(slot_group) - 1
+
+
 def _slot_permissions_active(slot_uid: int | None) -> bool:
     return slot_uid is not None and platform.system() == "Linux" and os.geteuid() == 0
-
-
-_REAP_TIMEOUT_SECONDS = 10.0
 
 
 def _slot_pids(slot_uid: int, proc_root: Path = Path("/proc")) -> tuple[int, ...]:
@@ -441,14 +455,8 @@ def _slot_pids(slot_uid: int, proc_root: Path = Path("/proc")) -> tuple[int, ...
     slot cleanup self-contained and avoids adding a runtime package only for
     this one operation.
     """
-    try:
-        entries = tuple(proc_root.iterdir())
-    except OSError as exc:
-        log.warning("failed to scan %s for slot user %s: %s", proc_root, slot_uid, exc)
-        return ()
-
     pids: list[int] = []
-    for entry in entries:
+    for entry in proc_root.iterdir():
         if not entry.name.isdecimal():
             continue
         try:
@@ -476,24 +484,28 @@ def _slot_pids(slot_uid: int, proc_root: Path = Path("/proc")) -> tuple[int, ...
     return tuple(pids)
 
 
+_REAP_TIMEOUT = 10.0
+# Directories any slot can leave files in: world-writable, shared by the container.
+_SHARED_TMP_ROOTS = tuple(map(Path, ("/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/dev/mqueue")))
+
+
 def _reap_slot(slot_uid: int | None) -> None:
-    """Kill a slot UID's leftover processes, then delete its files in `/tmp`.
+    """Kill a slot UID's leftover processes, then delete its files in `/tmp` and the like.
 
     Slot UIDs are reused. A previous task's straggler process must not survive
     long enough to observe or interfere with the next task assigned to that UID,
     and its `/tmp` files must not outlive the task (see `_sweep_slot_tmp`).
     Processes die first so none can recreate files behind the sweep.
 
-    Raises `RuntimeError` when processes keep coming back; the slot must not
-    be used again then.
+    Raises if one is still there after `_REAP_TIMEOUT`; the UID must not be reused then.
     """
     if not _slot_permissions_active(slot_uid):
         return
     assert slot_uid is not None
-    deadline = time.monotonic() + _REAP_TIMEOUT_SECONDS
-    while _slot_pids(slot_uid):
+    deadline = time.monotonic() + _REAP_TIMEOUT
+    while pids := _slot_pids(slot_uid):
         if time.monotonic() > deadline:
-            raise RuntimeError(f"processes of slot user {slot_uid} survived being killed")
+            raise RuntimeError(f"slot user {slot_uid} still has processes: {pids[:10]}")
         # `kill -1` as that user reaches all of its processes at once. Killing
         # them one by one loses against a process that keeps forking.
         subprocess.run(
@@ -501,15 +513,17 @@ def _reap_slot(slot_uid: int | None) -> None:
             cwd="/",
             check=False,
             capture_output=True,
-            timeout=_REAP_TIMEOUT_SECONDS,
+            timeout=_REAP_TIMEOUT,
             **_slot_subprocess_kwargs(slot_uid),
         )
         time.sleep(0.02)
-    _sweep_slot_tmp(slot_uid)
+    for tmp_root in _SHARED_TMP_ROOTS:
+        if tmp_root.is_dir():
+            _sweep_slot_tmp(slot_uid, tmp_root)
 
 
-def _sweep_slot_tmp(slot_uid: int, tmp_root: Path = Path("/tmp")) -> None:
-    """Delete every entry `slot_uid` owns under the container-wide `/tmp`.
+def _sweep_slot_tmp(slot_uid: int, tmp_root: Path) -> None:
+    """Delete every entry `slot_uid` owns under a container-wide directory like `/tmp`.
 
     `TMPDIR` points slots at their workspace's `.omp-tmp`, but agents still
     write literal `/tmp/<name>` paths. Left behind, such a file is readable by
@@ -563,8 +577,10 @@ def _prepare_slot_tmpdir(workspace: Workspace, slot_uid: int | None) -> Path:
     return tmpdir
 
 
-def _slot_subprocess_kwargs(slot_uid: int | None, *, slot_group: str = "omp") -> dict[str, Any]:
+def _slot_subprocess_kwargs(slot_uid: int | None, *, slot_group: str = "omp", caches: bool = False) -> dict[str, Any]:
     """Return subprocess identity kwargs for commands that should run as a slot.
+
+    `caches` opens the shared tool caches, see `_resolve_cache_gid`.
 
     `preexec_fn` is intentionally avoided: the worker runs tasks in threads,
     and `subprocess` warns that `preexec_fn` is unsafe in multithreaded
@@ -577,7 +593,7 @@ def _slot_subprocess_kwargs(slot_uid: int | None, *, slot_group: str = "omp") ->
     return {
         "user": slot_uid,
         "group": slot_uid,
-        "extra_groups": [_resolve_slot_gid(slot_group)],
+        "extra_groups": [_resolve_slot_gid(slot_group), *((_resolve_cache_gid(slot_group),) if caches else ())],
         "umask": 0o002,
     }
 
@@ -601,7 +617,8 @@ def _prepare_slot_runtime_env(
     ``workspace_config`` layers the repo's declared caches on top: each
     private cache lives under the workspace-private XDG cache, each shared
     cache points at its host path (the slot's own subdirectory for a
-    ``per_slot`` one), and ``workspace_config.env`` is applied last (it only
+    ``per_slot`` one) or, for a contributor's PR, at an empty directory in the
+    workspace, and ``workspace_config.env`` is applied last (it only
     overrides TMPDIR/XDG_* when it names them explicitly).
 
     ``toolchains`` + ``toolchains_root`` put the repo's provisioned tool
@@ -632,7 +649,12 @@ def _prepare_slot_runtime_env(
             env[pc.env] = str(target)
         active_uid = slot_uid if _slot_permissions_active(slot_uid) else None
         for sc in workspace_config.shared_caches:
-            env[sc.env] = sc.slot_path(active_uid) if sc.per_slot and active_uid is not None else sc.path
+            if is_pr_head_branch(workspace.branch):
+                target = xdg_cache / "shared" / sc.name
+                needed.append(target)
+                env[sc.env] = str(target)
+            else:
+                env[sc.env] = sc.slot_path(active_uid) if sc.per_slot and active_uid is not None else sc.path
         env.update(workspace_config.env)
     if toolchains is not None and toolchains_root is not None:
         prepend_dirs, append_dirs = toolchain_path_entries(toolchains, toolchains_root)

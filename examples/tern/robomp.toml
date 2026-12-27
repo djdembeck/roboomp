@@ -71,8 +71,8 @@ timeout = 300
 best_effort = true
 
 # Cargo registry/target, the rustup toolchain, and the uv / Go caches are safe
-# to share across slots (their tools lock them; provisioned group-writable
-# under /data/cache).
+# to share across slots (their tools lock them; under /data/cache, closed to
+# contributors' PRs).
 [[profiles.tern.workspace.shared_caches]]
 name = "cargo"
 path = "/data/cache/cargo"

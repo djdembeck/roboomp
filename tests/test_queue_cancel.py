@@ -296,6 +296,42 @@ async def test_start_reaps_configured_slot_uids(
 
 
 @pytest.mark.asyncio
+async def test_start_withholds_only_the_slot_that_cannot_be_reaped(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stuck = True
+
+    def reap(uid: int) -> None:
+        if stuck and uid == 2001:
+            raise RuntimeError("process will not die")
+
+    closed: list[int | None] = []
+    monkeypatch.setattr("robomp.queue._reap_slot", reap)
+    monkeypatch.setattr("robomp.slot_pool._RECYCLE_RETRY_SECONDS", 0.01)
+    slots = SlotPool([2001, 2002])
+    pool = WorkerPool(
+        settings=settings,
+        db=db,
+        github=_StubGitHub(),  # type: ignore[arg-type]
+        sandbox=_StubSandbox(),  # type: ignore[arg-type]
+        git_transport=_StubGitTransport(),  # type: ignore[arg-type]
+        slot_pool=slots,
+    )
+    monkeypatch.setattr(pool.sandbox, "close_workspaces", closed.append)
+
+    await pool.start()
+    try:
+        assert {2001, 2002} <= set(closed)
+        assert await asyncio.wait_for(slots.acquire(), timeout=1) == 2002
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(slots.acquire(), timeout=0.1)
+        stuck = False
+        assert await asyncio.wait_for(slots.acquire(), timeout=1) == 2001
+    finally:
+        await pool.stop(drain_timeout=0.01, kill_timeout=0.01)
+
+
+@pytest.mark.asyncio
 async def test_run_event_reaps_slot_before_release(
     settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:

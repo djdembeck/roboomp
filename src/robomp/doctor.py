@@ -20,6 +20,7 @@ from typing import Any, Literal
 import httpx
 
 from robomp import persona
+from robomp.agent_launch import UNTRUSTED_PROJECT_FLAG, require_untrusted_project_support
 from robomp.config import Settings
 from robomp.github_backend import GitHubBackend
 from robomp.provision import toolchain_path_entries
@@ -79,7 +80,10 @@ async def run_doctor(
 
     profiles = _check_repos(settings, checks)
     checks.extend(_check_lanes(settings))
-    checks.append(await asyncio.to_thread(_check_omp, settings.omp_command, env))
+    omp = await asyncio.to_thread(_check_omp, settings.omp_command, env)
+    checks.append(omp)
+    if omp.status == "ok" and any(profile.pr_review.enabled for profile in profiles.values()):
+        checks.append(await asyncio.to_thread(_check_untrusted_project, settings.omp_command, env))
     checks.extend(_check_gateway_config(settings.gateway, env))
     for repo, profile in profiles.items():
         checks.append(_check_commands(repo, profile, settings.toolchains_root, env))
@@ -167,6 +171,15 @@ def _check_omp(command: str, env: Mapping[str, str]) -> CheckResult:
         return CheckResult("omp", "error", f"{exe} --version exited {proc.returncode}: {output[:200]}")
     version = next((line.strip() for line in proc.stdout.splitlines() if line.strip()), "unknown version")
     return CheckResult("omp", "ok", f"{exe} ({version})")
+
+
+def _check_untrusted_project(command: str, env: Mapping[str, str]) -> CheckResult:
+    """PR reviews refuse to start on an omp that would obey the contributor's checkout."""
+    try:
+        require_untrusted_project_support(command, path=env.get("PATH"))
+    except RuntimeError as exc:
+        return CheckResult("omp:untrusted-project", "error", str(exc))
+    return CheckResult("omp:untrusted-project", "ok", f"supports {UNTRUSTED_PROJECT_FLAG}")
 
 
 def _check_gateway_config(gateway: GatewayConfig | None, env: Mapping[str, str]) -> list[CheckResult]:

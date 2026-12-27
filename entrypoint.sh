@@ -33,7 +33,7 @@ if [ -z "${ROBOMP_CONFIG+x}" ] && [ -f /config/robomp.toml ]; then
     export ROBOMP_CONFIG=/config/robomp.toml
 fi
 
-# Shared tool caches are writable by $SLOT_GROUP so every slot can fill them.
+# Shared tool caches are writable by ${SLOT_GROUP}-cache so every slot can fill them.
 # Keep new files and directories compatible with that model.
 umask 0002
 
@@ -51,6 +51,8 @@ fi
 # user + private group per slot: ${SLOT_GROUP}-1..N with UIDs/GIDs
 # SLOT_UID_BASE..SLOT_UID_BASE+N-1.
 /usr/sbin/groupadd -f -g "$((SLOT_UID_BASE - 1))" "$SLOT_GROUP"
+# No slot user is a member: the orchestrator adds this group to trusted runs only.
+/usr/sbin/groupadd -f -g "$((SLOT_UID_BASE - 2))" "${SLOT_GROUP}-cache"
 for i in $(seq 1 "$MAX_SLOTS"); do
     slot_user="${SLOT_GROUP}-$i"
     slot_id=$((SLOT_UID_BASE + i - 1))

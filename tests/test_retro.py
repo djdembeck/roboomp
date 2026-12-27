@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import threading
@@ -263,7 +264,14 @@ async def test_notify_merged_pr_respects_opt_in_and_slot_pool(
     assert synth.calls == []
 
     reaped: list[int | None] = []
-    monkeypatch.setattr(retro_module, "_reap_slot", lambda uid: reaped.append(uid))
+
+    def reap(uid: int | None) -> None:
+        reaped.append(uid)
+        if len(reaped) == 1:
+            raise RuntimeError("process will not die")
+
+    monkeypatch.setattr(retro_module, "_reap_slot", reap)
+    monkeypatch.setattr("robomp.slot_pool._RECYCLE_RETRY_SECONDS", 0.2)
 
     # Merged fix PR acquires a slot UID, passes it to synthesize, reaps it, and releases it.
     ran = await service.notify_merged_pr(
@@ -279,9 +287,10 @@ async def test_notify_merged_pr_respects_opt_in_and_slot_pool(
     assert reaped == [2011]
     assert db.list_repo_notes("octo/widget") == []
     assert len(db.list_retro_runs("octo/widget")) == 1
-    # Slot was returned to the pool.
-    reacquired = await slot_pool.acquire()
+    # The slot returns to the pool only once its cleanup worked.
+    reacquired = await asyncio.wait_for(slot_pool.acquire(), timeout=2)
     assert reacquired == 2011
+    assert reaped == [2011, 2011]
     slot_pool.release(reacquired)
 
 

@@ -599,26 +599,33 @@ def test_reap_slot_noops_when_permissions_inactive(monkeypatch: pytest.MonkeyPat
     assert calls == []
 
 
-def test_reap_slot_kills_slot_uid_on_linux_root(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reap_slot_kills_slot_uid_on_linux_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[int, int]] = []
 
     monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
-    # The first round misses a process that was just being forked.
-    left = [(111, 222), (333,), ()]
-    monkeypatch.setattr("robomp.sandbox._slot_pids", lambda _uid: left.pop(0))
+    # 333 was forked while the first two were being killed.
+    scans = iter([(111, 222), (333,), ()])
+    monkeypatch.setattr("robomp.sandbox._slot_pids", lambda _uid: next(scans))
     monkeypatch.setattr("robomp.sandbox.subprocess.run", lambda _cmd, **kwargs: calls.append(kwargs["user"]))
-    swept: list[int] = []
-    monkeypatch.setattr("robomp.sandbox._sweep_slot_tmp", swept.append)
+    monkeypatch.setattr("robomp.sandbox._SHARED_TMP_ROOTS", (tmp_path, tmp_path / "missing"))
+    swept: list[tuple[int, Path]] = []
+    monkeypatch.setattr("robomp.sandbox._sweep_slot_tmp", lambda uid, root: swept.append((uid, root)))
 
     _reap_slot(2001)
 
     assert calls == [2001, 2001]
-    assert swept == [2001]
+    assert swept == [(2001, tmp_path)]
 
-    monkeypatch.setattr("robomp.sandbox._REAP_TIMEOUT_SECONDS", 0.05)
+
+def test_reap_slot_fails_when_a_process_survives(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+    monkeypatch.setattr("robomp.sandbox._REAP_TIMEOUT", 0.05)
     monkeypatch.setattr("robomp.sandbox._slot_pids", lambda _uid: (111,))
-    with pytest.raises(RuntimeError, match="survived"):
+    monkeypatch.setattr("robomp.sandbox.subprocess.run", lambda _cmd, **_kwargs: None)
+
+    with pytest.raises(RuntimeError, match="still has processes"):
         _reap_slot(2001)
 
 
