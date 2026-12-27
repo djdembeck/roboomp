@@ -22,6 +22,7 @@ from robomp.backlog import BacklogItem, sweep_backlog
 from robomp.config import Settings, load_settings
 from robomp.db import INACTIVE_EVENT_STATES, Database, get_database
 from robomp.doctor import run_doctor
+from robomp.follow import follow_repo
 from robomp.git_ops import drop_secret_env
 from robomp.github_backend import GitHubBackend
 from robomp.host_tools import ReleaseToolContext, ToolBindings
@@ -38,7 +39,14 @@ from robomp.manual_triage import (
 )
 from robomp.provision import provision_all
 from robomp.repo_build import resolve_repo_build
-from robomp.repo_config import FileConfig, GatewayConfig, ManifestSet, RepoProfile, load_file_config
+from robomp.repo_config import (
+    FileConfig,
+    GatewayConfig,
+    ManifestSet,
+    RepoProfile,
+    load_file_config,
+    load_manifests,
+)
 from robomp.retro import idle_slot_uid
 from robomp.sandbox import GitTransport, SandboxManager, _reap_slot
 from robomp.server import _build_github_and_transport, create_app
@@ -419,7 +427,44 @@ def labels_sync(repo: str | None, dry_run: bool, as_json: bool) -> None:
 
 @main.group("cache")
 def cache_group() -> None:
-    """Manage build-artifact caches."""
+    """Manage build-artifact and compile caches."""
+
+
+@cache_group.command("follow")
+@click.argument("repo")
+@click.option("--url", help="Clone URL (default: the public GitHub one).")
+@click.option(
+    "--root",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=Path("/data/follow"),
+    show_default=True,
+    help="Directory for the checkout and home.",
+)
+@click.option("--every", type=click.FloatRange(min=1), default=300.0, show_default=True, help="Seconds between checks.")
+@click.option("--once", is_flag=True, help="Build the newest commit, then exit: 1 if anything failed.")
+@click.pass_context
+def cache_follow(ctx: click.Context, repo: str, url: str | None, root: Path, every: float, once: bool) -> None:
+    """Build every new default-branch commit of REPO to fill its compile cache.
+
+    Runs the profile's `[workspace.follow]` commands. Run it in a container of
+    its own, as a user no agent slot has: later runs trust what it writes. It
+    needs no credentials, only the manifest.
+    """
+    profile = load_manifests(ctx.obj["config_paths"]).resolve_repo(repo)
+    if profile.workspace.follow is None:
+        click.echo(f"{repo}: its profile has no [workspace.follow]", err=True)
+        sys.exit(2)
+    configure_logging(None)
+    ok = follow_repo(
+        repo,
+        profile,
+        url=url or f"https://github.com/{repo}.git",
+        root=root,
+        toolchains_root=Path(os.environ.get("ROBOMP_TOOLCHAINS_ROOT", "/data/toolchains")),
+        every=every,
+        once=once,
+    )
+    sys.exit(0 if ok else 1)
 
 
 def _has_buildable_caches(profile: RepoProfile) -> bool:

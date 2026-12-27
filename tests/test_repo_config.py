@@ -583,13 +583,22 @@ def test_lane_name_from_name_key_or_directory(tmp_path: Path) -> None:
     assert FileConfig().lane_name == "default"
 
 
-def test_shared_cache_path_cannot_be_both_shared_and_per_slot(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("option", "first", "second"),
+    [
+        ("per_slot", ", per_slot = true", ""),
+        ("max_gb", ", per_slot = true, max_gb = 40", ", per_slot = true"),
+        # A closed declaration must not lose to one that opens the directory to pull requests.
+        ("pr_check", "", ', pr_check = "true"'),
+    ],
+)
+def test_shared_cache_path_cannot_be_provisioned_two_ways(tmp_path: Path, option: str, first: str, second: str) -> None:
     cache = '[workspace]\nshared_caches = [{{ name = "{}", env = "CARGO_TARGET_DIR", path = "/c/target"{} }}]\n'
-    omp = _manifest(tmp_path, "omp", cache.format("a", ", per_slot = true") + '[repos."can1357/oh-my-pi"]\n')
-    tern = _manifest(tmp_path, "tern", cache.format("b", "") + '[repos."stencil-hq/tern"]\n')
+    omp = _manifest(tmp_path, "omp", cache.format("a", first) + '[repos."can1357/oh-my-pi"]\n')
+    tern = _manifest(tmp_path, "tern", cache.format("b", second) + '[repos."stencil-hq/tern"]\n')
     manifests = load_manifests([omp.source_path, tern.source_path])  # type: ignore[list-item]
 
-    with pytest.raises(ValueError, match="'/c/target' is declared both"):
+    with pytest.raises(ValueError, match=f"'/c/target' is declared with different {option} settings"):
         manifests.all_shared_caches()
 
 

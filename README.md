@@ -187,8 +187,9 @@ Read-only gates (`mutates = false`) block publishing on failure. The agent may p
 
 `[workspace]` also takes:
 
-- `shared_caches = [{ name, path, env }]` — host directory shared across workspaces, exported via `env`. Add `per_slot = true` for Cargo's target directory and other tools that chmod files they rewrite: each agent slot gets its own `slot-<uid>` subdirectory, at the cost of one copy per slot on disk. Later runs execute what is in these directories, so runs on a contributor's pull request cannot enter them and start from empty ones in their own workspace. Older versions let them write here: after upgrading, stop roboomp and empty the shared cache directories once.
+- `shared_caches = [{ name, path, env }]` — host directory shared across workspaces, exported via `env`. Add `per_slot = true` for Cargo's target directory and other tools that chmod files they rewrite: each agent slot gets its own `slot-<uid>` subdirectory, at the cost of one copy per slot on disk. `max_gb` empties such a subdirectory after a task that left it larger. Later runs execute what is in these directories, so runs on a contributor's pull request cannot enter them and start from empty ones in their own workspace. `pr_check = "cargo fetch --locked --offline"` lets them read (never write) a directory when that command succeeds in their checkout. Older versions let them write here: after upgrading, stop roboomp and empty the shared cache directories once.
 - `private_caches = [{ name, relpath, env }]` — per-workspace directory (safe across UID slots).
+- `follow = { commands, env }` — what `robomp cache follow owner/repo` builds from each new default-branch commit, to fill a compile cache every agent can read. Run it as a service of its own under a user no agent has, with its own `/data`: runs trust what it writes, pull requests included. [`examples/tern`](examples/tern) sets this up for Rust with [kache](https://github.com/kunobi-ninja/kache).
 - `reclaim_dirs` / `reclaim_max_depth` — directories deleted when a workspace is released.
 - `env` — extra environment for bootstrap, gates and the agent.
 
@@ -342,6 +343,7 @@ Copy the example into `./config/` (or its `[profiles.*]` block into your `robomp
 | `robomp doctor [--online]` | Diagnose config, toolchains, prompts and caches; `--online` also checks forge + gateway reachability |
 | `robomp labels sync [--dry-run]` | Create/update the configured taxonomy labels on every repo |
 | `robomp cache warm` | Build missing `[[artifact_caches]]` entries via `build_command` |
+| `robomp cache follow owner/repo` | Keep a compile cache filled from the default branch (`[workspace.follow]`) |
 | `robomp serve` | Run the webhook server and worker pool |
 | `robomp triage owner/repo#N` | Enqueue a manual triage |
 | `robomp replay <delivery_id>` | Re-run a recorded webhook delivery |
