@@ -19,6 +19,7 @@ import logging
 import os
 import random
 import shutil
+import stat
 import sys
 import threading
 from dataclasses import dataclass
@@ -227,6 +228,8 @@ def _ensure_agent_run_dir(agent_home: Path, slot_group: str) -> None:
     must be able to create or enter regardless of which slot made them first.
     The tree stays group ``slot_group``, setgid, group-writable; slot
     subprocesses spawn with umask 0002 so their entries inherit group write.
+    Slots can swap any name in it for a symlink, so ownership and mode are set
+    on descriptors opened without following one.
     """
     if os.geteuid() != 0:
         return
@@ -237,14 +240,18 @@ def _ensure_agent_run_dir(agent_home: Path, slot_group: str) -> None:
         return
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
-        for root, _dirs, files in os.walk(run_dir):
-            root_path = Path(root)
-            os.chown(root_path, -1, gid)
-            root_path.chmod(0o2770)
+        for _root, _dirs, files, dir_fd in os.fwalk(run_dir):
+            os.fchown(dir_fd, -1, gid)
+            os.fchmod(dir_fd, 0o2770)
             for name in files:
-                file_path = root_path / name
-                os.chown(file_path, -1, gid)
-                file_path.chmod(0o660)
+                if not stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                    continue
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                try:
+                    os.fchown(fd, -1, gid)
+                    os.fchmod(fd, 0o660)
+                finally:
+                    os.close(fd)
     except OSError as exc:
         log.warning("Failed to prepare agent run dir %s: %s", run_dir, exc)
 
@@ -1087,10 +1094,12 @@ def _select_kickoff_notes(
     matched: list[Any] = []
     if task_kind == "review_pr" and pr is not None:
         repo_dir = Path(inputs.workspace.repo_dir)
-        touched = blame.changed_files_between(repo_dir, f"origin/{pr.base_ref}", "HEAD", triple_dot=True)
+        touched = blame.changed_files_between(
+            repo_dir, f"origin/{pr.base_ref}", "HEAD", triple_dot=True, slot_uid=inputs.slot_uid
+        )
         if not touched and pr.base_ref != inputs.repo.default_branch:
             touched = blame.changed_files_between(
-                repo_dir, f"origin/{inputs.repo.default_branch}", "HEAD", triple_dot=True
+                repo_dir, f"origin/{inputs.repo.default_branch}", "HEAD", triple_dot=True, slot_uid=inputs.slot_uid
             )
         if touched:
             matched = notes.relevant_notes_for_paths(

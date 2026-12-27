@@ -20,6 +20,7 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,8 +82,8 @@ def git_env(safe_directory: Path | None = None) -> dict[str, str]:
     """Environment for git run by the orchestrator itself: no secrets, no hooks, no fsmonitor.
 
     `safe_directory` whitelists a repo owned by another uid. Root never runs
-    git inside a repo: pools have their own user (`pool_run_kwargs`), and a
-    worktree's git runs as its slot.
+    git inside a repo: pools have their own user (`pool_run_kwargs`), and git
+    in a checkout runs as its slot.
     """
     env = _scrubbed_git_env()
     for key, value in _INERT_GIT_CONFIG:
@@ -135,10 +136,6 @@ def _http_extra_header_key(auth_url: str | None) -> str:
 
 
 _CRED_URL = re.compile(r"(https?://)([^:/@\s]+):([^@/\s]+)@")
-_BAD_OBJECT_REF_RE = re.compile(
-    r"(?:fatal: bad object (?P<bad>refs/[^\s]+)|error: (?P<invalid>refs/[^\s]+) does not point to a valid object!)"
-)
-_FETCH_PRUNE_REPAIR_ATTEMPTS = 8
 
 _SHARED_OMP_GID = 2000
 _AGENT_HOME = Path("/srv/agent-home")
@@ -162,16 +159,15 @@ _POOL_USER_ENV = {"HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": os.devnull}
 def pool_identity(pool_dir: Path) -> dict[str, Any]:
     """`subprocess` kwargs that drop to the clone pool's own unprivileged user.
 
-    Slots write refs, logs and objects in a pool, so whatever git can be
-    tricked into there must not happen as root. The user's id is the slot
-    group's id, which the pool directory carries: never a slot's uid, so slots
-    can neither signal nor trace it. Empty when this process cannot switch
-    users or the pool has no slot group, i.e. when slots are off.
+    Only that user writes in a pool; slots read it through the group. Its id
+    is the slot group's id, which the pool directory carries: never a slot's
+    uid, so slots can neither signal nor trace it. Empty when this process
+    cannot switch users or the pool has no slot group, i.e. when slots are off.
     """
     if platform.system() != "Linux" or os.geteuid() != 0 or not pool_dir.is_dir():
         return {}
     gid = pool_dir.stat().st_gid
-    return {"user": gid, "group": gid, "extra_groups": [], "umask": 0o002} if gid else {}
+    return {"user": gid, "group": gid, "extra_groups": [], "umask": 0o027} if gid else {}
 
 
 def pool_run_kwargs(pool_dir: Path) -> dict[str, Any]:
@@ -354,163 +350,20 @@ def _run_pool_git(
     auth_url: str | None = None,
     extra_env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
-    umask: int | None = None,
     input: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """`_run_git` in a clone pool, as the pool's own user (see `pool_identity`)."""
     identity = pool_identity(pool_dir)
-    if umask is not None:
-        identity["umask"] = umask
     return _run_git(
         args,
         cwd=cwd or pool_dir,
         token=token,
         auth_url=auth_url,
-        extra_env={**(extra_env or {}), **(_POOL_USER_ENV if "user" in identity else {})},
+        extra_env={**(extra_env or {}), **(_POOL_USER_ENV if identity else {})},
         safe_directory=pool_dir,
         input=input,
         **identity,
     )
-
-
-def _remove_from_pool(pool_dir: Path, path: Path) -> bool:
-    """Delete `path` inside a pool as the pool's user, because slots can swap directories on the way to it."""
-    identity = pool_identity(pool_dir)
-    proc = subprocess.run(
-        ["rm", "-rf", "--", str(path)], check=False, capture_output=True, text=True, env=_scrubbed_git_env(), **identity
-    )
-    if proc.returncode != 0:
-        log.warning("failed to remove pool entry", extra={"path": str(path), "stderr": proc.stderr[:500]})
-    return proc.returncode == 0
-
-
-def _git_dir(repo_dir: Path) -> Path | None:
-    dot_git = repo_dir / ".git"
-    if dot_git.is_dir():
-        return dot_git
-    if dot_git.is_file():
-        try:
-            text = dot_git.read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        prefix = "gitdir:"
-        if not text.startswith(prefix):
-            return None
-        git_dir = Path(text[len(prefix) :].strip())
-        return git_dir if git_dir.is_absolute() else (repo_dir / git_dir).resolve()
-    if (repo_dir / "HEAD").exists() and (repo_dir / "objects").is_dir():
-        return repo_dir
-    return None
-
-
-def _resolve_alternate_path(objects_dir: Path, raw: str) -> Path:
-    path = Path(raw)
-    if path.is_absolute():
-        return path
-    return (objects_dir / path).resolve()
-
-
-def _prune_missing_alternates(repo_dir: Path) -> bool:
-    """Drop object alternates that point at directories no longer mounted.
-
-    The bot never configures alternates for pool clones. If one leaks in from
-    an external git invocation and points at a temp directory, every later
-    fetch emits warnings and refs whose objects lived only there become
-    unreadable. Removing the file lets the repair path below delete those
-    broken refs and recover the pool without recloning it.
-    """
-    git_dir = _git_dir(repo_dir)
-    if git_dir is None:
-        return False
-    objects_dir = git_dir / "objects"
-    alternates = objects_dir / "info" / "alternates"
-    try:
-        lines = alternates.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return False
-
-    if all(_resolve_alternate_path(objects_dir, line.strip()).is_dir() for line in lines if line.strip()):
-        return False
-    if not _remove_from_pool(repo_dir, alternates):
-        return False
-    log.warning("pruned missing git alternates", extra={"repo_dir": str(repo_dir)})
-    return True
-
-
-def _is_safe_ref_name(ref: str) -> bool:
-    if not ref.startswith("refs/"):
-        return False
-    if any(ch in ref for ch in "\0\r\n\t "):
-        return False
-    return all(part not in ("", ".", "..") for part in ref.split("/"))
-
-
-def _bad_refs_from_fetch_output(output: str) -> tuple[str, ...]:
-    refs: list[str] = []
-    seen: set[str] = set()
-    for match in _BAD_OBJECT_REF_RE.finditer(output):
-        ref = match.group("bad") or match.group("invalid") or ""
-        if ref in seen or not _is_safe_ref_name(ref):
-            continue
-        seen.add(ref)
-        refs.append(ref)
-    return tuple(refs)
-
-
-def _forget_worktrees_on(repo_dir: Path, ref: str) -> bool:
-    """Drop the pool's registration of every worktree whose ``HEAD`` is on ``ref``.
-
-    A worktree that has the soon-to-be-deleted branch checked out keeps a
-    stale ``HEAD`` pointer after ``update-ref -d`` succeeds in the shared
-    refs store. The next ``git fetch`` then re-reports the same "bad object"
-    error because git inspects every worktree's ``HEAD`` for connectivity.
-    The checkout itself stays with its slot; ``ensure_workspace`` finds the
-    registration gone and rebuilds it.
-    """
-    git_dir = _git_dir(repo_dir)
-    if git_dir is None:
-        return False
-    forgot = False
-    for head in git_dir.glob("worktrees/*/HEAD"):
-        try:
-            current = head.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeDecodeError):
-            continue
-        if current == f"ref: {ref}" and _remove_from_pool(repo_dir, head.parent):
-            forgot = True
-            log.warning(
-                "forgot worktree during fetch repair",
-                extra={"repo_dir": str(repo_dir), "worktree": head.parent.name, "git_ref": ref},
-            )
-    return forgot
-
-
-def _delete_bad_refs(repo_dir: Path, output: str) -> bool:
-    bad_refs = _bad_refs_from_fetch_output(output)
-    if not bad_refs:
-        return False
-    changed = False
-    for ref in bad_refs:
-        changed |= _forget_worktrees_on(repo_dir, ref)
-        proc = _run_pool_git(["update-ref", "-d", ref], repo_dir)
-        if proc.returncode == 0:
-            changed = True
-            log.warning(
-                "deleted invalid git ref during fetch repair",
-                extra={"repo_dir": str(repo_dir), "git_ref": ref},
-            )
-            continue
-        log.warning(
-            "failed to delete invalid git ref during fetch repair",
-            extra={"repo_dir": str(repo_dir), "git_ref": ref, "stderr": proc.stderr[:500]},
-        )
-    return changed
-
-
-def _repair_fetch_prune_failure(repo_dir: Path, output: str) -> bool:
-    pruned_alternates = _prune_missing_alternates(repo_dir)
-    deleted_refs = _delete_bad_refs(repo_dir, output)
-    return pruned_alternates or deleted_refs
 
 
 def _explicit_remote_env(remote_url: str | None, *, cwd: Path) -> dict[str, str] | None:
@@ -544,8 +397,8 @@ def clone(
 ) -> None:
     """Fresh `git clone --filter=blob:none` into `target`, as the pool's user.
 
-    The umask keeps slots out of the new pool until `sandbox._seal_pool` has
-    taken its config away from them.
+    Checkouts borrow the pool's objects, also ones no pool ref reaches any
+    more, so its garbage collection never deletes any.
     """
     target.mkdir(parents=True, exist_ok=True)
     if identity := pool_identity(target):
@@ -553,6 +406,8 @@ def clone(
         target.chmod(0o2750)
     args = [
         "clone",
+        "-c",
+        "gc.pruneExpire=never",
         "--filter=blob:none",
         "--no-tags",
         "--branch",
@@ -561,7 +416,7 @@ def clone(
         str(target),
     ]
     _check(
-        _run_pool_git(args, target, cwd=target.parent, token=token, auth_url=auth_url, umask=0o027),
+        _run_pool_git(args, target, cwd=target.parent, token=token, auth_url=auth_url),
         ["git", *args],
     )
 
@@ -579,8 +434,6 @@ def fetch_prune(
     an explicit branch refspec so checkout and push-lease logic still see
     fresh `refs/remotes/origin/*`.
     """
-    _prune_missing_alternates(repo_dir)
-    last_proc: subprocess.CompletedProcess[str] | None = None
     extra_env = _explicit_remote_env(remote_url, cwd=repo_dir)
     args = (
         ["fetch", "--prune", "origin"]
@@ -594,16 +447,10 @@ def fetch_prune(
             "+refs/heads/*:refs/remotes/origin/*",
         ]
     )
-    for _ in range(_FETCH_PRUNE_REPAIR_ATTEMPTS):
-        proc = _run_pool_git(args, repo_dir, token=token, auth_url=auth_url, extra_env=extra_env)
-        if proc.returncode == 0:
-            return
-        last_proc = proc
-        output = f"{proc.stderr}\n{proc.stdout}"
-        if not _repair_fetch_prune_failure(repo_dir, output):
-            _check(proc, ["git", *args])
-    assert last_proc is not None
-    _check(last_proc, ["git", *args])
+    _check(
+        _run_pool_git(args, repo_dir, token=token, auth_url=auth_url, extra_env=extra_env),
+        ["git", *args],
+    )
 
 
 def _backfill_tip_blobs(
@@ -924,7 +771,7 @@ def inspect_dirty_state(
 
 
 def _verified_head(repo_dir: Path, expected_head: str | None, slot_uid: int | None) -> str:
-    """The worktree's HEAD, read as its slot; raises `HeadDriftError` unless it is `expected_head`."""
+    """The checkout's HEAD, read as its slot; raises `HeadDriftError` unless it is `expected_head`."""
     slot_kwargs = _slot_subprocess_kwargs(slot_uid)
     head = rev_parse_head(repo_dir, safe_directory=repo_dir if slot_kwargs else None, **slot_kwargs)
     if expected_head and head != expected_head:
@@ -937,6 +784,70 @@ def _verified_head(repo_dir: Path, expected_head: str | None, slot_uid: int | No
     return head
 
 
+def _import_commits(repo_dir: Path, pool_dir: Path, head: str, slot_uid: int | None) -> None:
+    """Copy `head` and whatever the pool lacks of its history from a checkout into the pool.
+
+    Nothing but a pack crosses over: the slot's git writes it, the pool's user
+    indexes it. A checkout's config and refs belong to its slot, so nobody
+    else opens that repository.
+    """
+    if repo_dir == pool_dir:
+        return
+    known = ["for-each-ref", "--format=^%(objectname)", "refs/remotes/origin"]
+    exclude = _check(_run_pool_git(known, pool_dir), ["git", *known]).stdout
+    pack = ["git", "pack-objects", "--revs", "--stdout", "-q", "--missing=allow-promisor"]
+    index = ["git", "index-pack", "--stdin"]
+    with tempfile.TemporaryFile() as file:
+        for cmd, options in (
+            (
+                pack,
+                {
+                    "cwd": repo_dir,
+                    "input": f"{head}\n{exclude}",
+                    "stdout": file,
+                    "env": git_env(repo_dir),
+                    **_slot_subprocess_kwargs(slot_uid),
+                },
+            ),
+            (
+                index,
+                {"cwd": pool_dir, "stdin": file, "stdout": subprocess.DEVNULL, **pool_run_kwargs(pool_dir)},
+            ),
+        ):
+            file.seek(0)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                    timeout=_DEFAULT_GIT_TIMEOUT_SECONDS,
+                    **options,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise GitCommandError(cmd, 124, "", f"timed out after {_DEFAULT_GIT_TIMEOUT_SECONDS:.0f}s") from exc
+            if proc.returncode != 0:
+                raise GitCommandError(cmd, proc.returncode, "", redact_credentials(proc.stderr))
+
+
+def _record_push(repo_dir: Path, pool_dir: Path, branch: str, head: str, slot_uid: int | None) -> None:
+    """Point `origin/<branch>` at the pushed commit, in the pool and in the checkout."""
+    args = ["update-ref", f"refs/remotes/origin/{branch}", head]
+    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
+    for where, proc in (
+        (pool_dir, _run_pool_git(args, pool_dir)),
+        (
+            repo_dir,
+            _run_git(args, cwd=repo_dir, token=None, safe_directory=repo_dir if slot_kwargs else None, **slot_kwargs),
+        ),
+    ):
+        if proc.returncode != 0:
+            log.warning(
+                "failed to refresh remote-tracking ref after push",
+                extra={"repo_dir": str(where), "branch": branch, "stderr": proc.stderr[:500]},
+            )
+
+
 def _push_from_pool(
     pool_dir: Path,
     options: list[str],
@@ -946,12 +857,10 @@ def _push_from_pool(
     remote_url: str | None,
     auth_url: str | None,
 ) -> None:
-    """Run `git push` in the clone pool, never in a worktree.
+    """Run `git push` in the clone pool, never in a checkout.
 
-    A slot owns its worktree's `.git` file and with it the config git reads
-    there, which is enough to send the PAT to another host (`curloptResolve`
-    plus `sslCAInfo`). The pool's config is root-owned, and the pool holds
-    every worktree's commits.
+    A slot owns its checkout's config, which is enough to send the PAT to
+    another host (`curloptResolve` plus `sslCAInfo`).
     """
     if remote_url is None:
         extra_env: dict[str, str] | None = None
@@ -981,7 +890,7 @@ def push(
     auth_url: str | None = None,
     slot_uid: int | None = None,
 ) -> PushResult:
-    """Push the `HEAD` of worktree `repo_dir` from its clone pool with a lease, optionally to an explicit URL.
+    """Push the `HEAD` of checkout `repo_dir` from its clone pool with a lease, optionally to an explicit URL.
 
     The lease is pinned to whatever SHA the local `refs/remotes/origin/<branch>`
     currently records — i.e. what the workspace last fetched. The push only
@@ -1004,7 +913,8 @@ def push(
     `--force-with-lease`, which compares against the remote ref.
     """
     head = _verified_head(repo_dir, expected_head, slot_uid)
-    # Probe the local remote-tracking ref. Missing → first push; we pin the
+    _import_commits(repo_dir, pool_dir, head, slot_uid)
+    # Probe the pool's remote-tracking ref. Missing → first push; we pin the
     # lease to the empty value so the push only succeeds if origin still has
     # no `<branch>`. Present → pin to that SHA.
     probe = _run_pool_git(["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], pool_dir)
@@ -1017,13 +927,7 @@ def push(
         remote_url=remote_url,
         auth_url=auth_url,
     )
-    if remote_url is not None:
-        update = _run_pool_git(["update-ref", f"refs/remotes/origin/{branch}", head], pool_dir)
-        if update.returncode != 0:
-            log.warning(
-                "failed to refresh remote-tracking ref after explicit-url push",
-                extra={"repo_dir": str(repo_dir), "branch": branch, "stderr": update.stderr[:500]},
-            )
+    _record_push(repo_dir, pool_dir, branch, head, slot_uid)
     return PushResult(head=head, branch=branch)
 
 
@@ -1041,6 +945,7 @@ def push_release(
 ) -> PushResult:
     """Atomically push a release branch and force its tag to the same commit."""
     head = _verified_head(repo_dir, expected_head, slot_uid)
+    _import_commits(repo_dir, pool_dir, head, slot_uid)
     _push_from_pool(
         pool_dir,
         ["--atomic"],
@@ -1049,6 +954,7 @@ def push_release(
         remote_url=remote_url,
         auth_url=auth_url,
     )
+    _record_push(repo_dir, pool_dir, branch, head, slot_uid)
     return PushResult(head=head, branch=branch)
 
 

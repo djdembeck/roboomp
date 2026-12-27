@@ -30,6 +30,9 @@ class _StubSandbox:
         del repo, number
         return False
 
+    def close_workspaces(self, slot_uid: int | None = None) -> None:
+        del slot_uid
+
     def reclaim_all_caches(self) -> int:
         return 0
 

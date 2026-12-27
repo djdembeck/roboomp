@@ -436,6 +436,7 @@ class WorkerPool:
                 if slot_acquired and slots is not None:
                     try:
                         await asyncio.to_thread(_reap_slot, slot_uid)
+                        await asyncio.to_thread(self.sandbox.close_workspaces, slot_uid)
                     finally:
                         slots.release(slot_uid)
                 # A moved run needs its installed dependencies again right away.

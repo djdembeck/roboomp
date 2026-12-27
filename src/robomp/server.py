@@ -197,6 +197,8 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
         profile_resolver=settings.for_repo,
         slot_group=settings.slot_group,
     )
+    # A crash leaves the workspaces of the tasks it interrupted open.
+    sandbox.close_workspaces()
     pool = pool_factory(settings, db, github, sandbox, git_transport)
     retro = RetroService(
         settings=settings,

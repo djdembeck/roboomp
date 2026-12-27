@@ -647,6 +647,8 @@ async def test_run_rpc_uses_workspace_xdg_dirs_for_slot_without_chown(
     monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox.os.chown", lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)))
+    # The slot's `mkdir -p`; no test process can become uid 2001.
+    monkeypatch.setattr("robomp.sandbox._slot_subprocess_kwargs", lambda *_args, **_kwargs: {})
     assert not any(c.env == "BUN_INSTALL_CACHE_DIR" for c in WorkspaceConfig().private_caches)
     profile = RepoProfile(
         workspace=WorkspaceConfig(
@@ -736,7 +738,10 @@ async def test_run_rpc_merges_todos_on_followup_with_resume(tmp_path: Path, sett
 
 
 @pytest.mark.asyncio
-async def test_run_rpc_passes_slot_uid_user_slot_group_and_omp_extra_group(tmp_path: Path, settings: Settings) -> None:
+async def test_run_rpc_passes_slot_uid_user_slot_group_and_omp_extra_group(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("robomp.sandbox._slot_permissions_active", lambda _uid: False)
     inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False, slot_uid=2001)
     loop = asyncio.new_event_loop()
     try:

@@ -7,7 +7,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 from typing import cast
@@ -18,11 +18,19 @@ from robomp import host_tools
 from robomp.artifact_cache import ArtifactCache
 from robomp.artifact_cache import compute_key as artifact_compute_key
 from robomp.db import Database
-from robomp.git_ops import GitCommandError, pool_identity
+from robomp.git_ops import pool_identity
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import IssueInfo, RepoInfo
 from robomp.repo_config import ArtifactCacheSpec, GateSpec, PrivateCacheSpec, RepoProfile, WorkspaceConfig
-from robomp.sandbox import LocalGitTransport, SandboxManager, Workspace, rename_workspace_branch
+from robomp.sandbox import (
+    LocalGitTransport,
+    SandboxManager,
+    Workspace,
+    pool_path,
+    rename_workspace_branch,
+    write_as_slot,
+)
+from robomp.worker import _ensure_agent_run_dir
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("ROBOMP_PERMISSION_E2E") != "1",
@@ -360,128 +368,141 @@ def test_git_pool_metadata_survives_root_push_and_retry_slot(
     assert retry_head != first_head
 
 
+def _require_linux_root() -> None:
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        pytest.skip("needs Linux root to drop to a slot uid")
+
+
 def test_slot_cannot_make_root_git_run_its_code(
     slot_tmp_path: Path,
     upstream_repo: Path,
     db: Database,
     tool_loop: asyncio.AbstractEventLoop,
 ) -> None:
-    """Replays oh-my-pi#24649-24653 as a real slot uid: plant config in the pool, then let root prepare the next PR."""
-    if platform.system() != "Linux" or os.geteuid() != 0:
-        pytest.skip("needs Linux root to drop to a slot uid")
+    """Replays oh-my-pi#24649-24653 as a real slot uid: whatever other tasks or root use must refuse the plant."""
+    _require_linux_root()
     workspaces = slot_tmp_path / "workspaces"
     first = _ensure_workspace(workspaces, upstream_repo, number=201, slot_uid=_SLOT_ONE)
+    other = _ensure_workspace(workspaces, upstream_repo, number=202, slot_uid=_SLOT_TWO)
     bindings = _bindings(db=db, tool_loop=tool_loop, workspace=first, upstream=upstream_repo, slot_uid=_SLOT_ONE)
-    git_dir = first.pool_dir / ".git"
-    before = (git_dir / "config").read_bytes()
+    pool = pool_path(workspaces, first.repo_full_name)
+    git_dir = pool / ".git"
+    config = (git_dir / "config").read_bytes()
 
-    attacks = (
+    for attack in (
         f"echo '[core] hooksPath = /tmp/x' >> {git_dir}/config",
-        f"git config --file {git_dir}/config core.hooksPath /tmp/x",
-        f"cp {git_dir}/config {git_dir}/evil && mv -f {git_dir}/evil {git_dir}/config",
         f"rm -f {git_dir}/config",
+        f"echo /tmp/evil > {git_dir}/commondir",
+        f"mkdir -p {git_dir}/modules/sub",
         f"touch {git_dir}/hooks/post-checkout",
-        f"mv {git_dir}/hooks {git_dir}/old-hooks",
-        f"mv {git_dir} {first.pool_dir}/.git-old",
-        f"mv {first.pool_dir} {first.pool_dir}-old",
-    )
-    for attack in attacks:
+        f"ln -s /etc/passwd {git_dir}/packed-refs.lock",
+        f"echo {'1' * 40} > {git_dir}/refs/heads/planted",
+        f"echo /tmp > {git_dir}/objects/info/alternates",
+        f"ln -s /etc/passwd {git_dir}/logs/planted",
+        f"mv {git_dir} {pool}/.git-old",
+        f"mv {pool} {pool}-old",
+        # The task's own folder is a gate it cannot rearrange, and other tasks' folders are shut.
+        f"mv {first.repo_dir} {first.root}/elsewhere",
+        f"ln -s /etc {first.root}/planted",
+        f"ls {other.root}",
+    ):
         proc = host_tools._run_repo_command(bindings, ["sh", "-c", attack])
         assert proc.returncode != 0, attack
-        assert (git_dir / "config").read_bytes() == before, attack
+    assert (git_dir / "config").read_bytes() == config
 
-    # Ordinary slot work in the shared pool still goes through.
+    # Ordinary work still goes through, from commit to push.
     _write_as_slot(bindings, "src/slot.ts", "export const slot = 1;\n")
     _run_ok(bindings, ["git", "add", "src/slot.ts"])
     _run_ok(bindings, ["git", "commit", "-m", "slot commit"])
     _run_ok(bindings, ["git", "checkout", "-b", "scratch", "origin/main"])
     _run_ok(bindings, ["git", "checkout", first.branch])
     renamed = rename_workspace_branch(first, "renamed-by-slot", slot_uid=_SLOT_ONE)
-    assert _run_ok(bindings, ["git", "branch", "--show-current"]).stdout.strip() == renamed
     head = host_tools._guarded_push_branch(bindings, {}, "gh_push_branch", renamed)
     assert _git(["--git-dir", str(upstream_repo), "rev-parse", renamed], cwd=slot_tmp_path).stdout.strip() == head
-    _ensure_workspace(workspaces, upstream_repo, number=202, slot_uid=_SLOT_TWO)
 
 
-def _plant_commondir(git_dir: Path, tmp: Path, _first: Workspace) -> str:
-    return (
-        f"cp -r {git_dir} {tmp}/evil; git config -f {tmp}/evil/config filter.x.smudge 'id -u >> {tmp}/ran; cat';"
-        f" rm -f {git_dir}/commondir; echo {tmp}/evil > {git_dir}/commondir"
-    )
-
-
-def _plant_submodule(git_dir: Path, tmp: Path, _first: Workspace) -> str:
-    config = f"git config -f {git_dir}/modules/sub/config"
-    return (
-        f"mkdir -p {git_dir}/modules && git init -q --bare {git_dir}/modules/sub;"
-        f" {config} remote.origin.url {tmp}/upstream.git;"
-        f" {config} remote.origin.uploadpack 'id -u >> {tmp}/ran; git-upload-pack'"
-    )
-
-
-def _plant_reflog(git_dir: Path, tmp: Path, _first: Workspace) -> str:
-    log = f"{git_dir}/logs/refs/remotes/origin/main"
-    return f"mkdir -p $(dirname {log}); rm -f {log}; ln -s {tmp}/victim {log}"
-
-
-def _plant_worktree_lock(git_dir: Path, tmp: Path, first: Workspace) -> str:
-    metadata = (first.repo_dir / ".git").read_text(encoding="utf-8").removeprefix("gitdir: ").strip()
-    return f"rm -f {metadata}/locked; ln -s {tmp}/victim {metadata}/locked"
-
-
-def _plant_alternates(git_dir: Path, tmp: Path, _first: Workspace) -> str:
-    info = f"{git_dir}/objects/info"
-    return f"mkdir -p {info}; rm -f {info}/alternates; ln -s {tmp}/victim {info}/alternates"
-
-
-@pytest.mark.parametrize(
-    "plant", [_plant_commondir, _plant_submodule, _plant_reflog, _plant_worktree_lock, _plant_alternates]
-)
-def test_what_a_slot_plants_never_acts_as_root(
-    plant: Callable[[Path, Path, Workspace], str],
+def test_what_a_slot_leaves_in_its_checkout_never_acts_as_root(
     slot_tmp_path: Path,
     upstream_repo: Path,
     db: Database,
     tool_loop: asyncio.AbstractEventLoop,
 ) -> None:
-    """A slot may write in the pool, so preparing the next issue there must neither run its code nor touch root's files."""
-    if platform.system() != "Linux" or os.geteuid() != 0:
-        pytest.skip("needs Linux root to drop to a slot uid")
+    """A checkout's config is its slot's. The orchestrator uses that repository only as a slot, pushes included."""
+    _require_linux_root()
     slot_tmp_path.chmod(0o777)
-    victim = slot_tmp_path / "victim"
-    victim.write_text("/tmp\n/gone\n", encoding="utf-8")
-    victim.chmod(0o644)
+    ran = slot_tmp_path / "ran"
     seed = slot_tmp_path / "seed"
-    # The pull request's own contribution: route every file through a filter, and name a submodule.
-    (seed / ".gitattributes").write_text("* filter=x\n", encoding="utf-8")
-    (seed / ".gitmodules").write_text('[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n', encoding="utf-8")
-    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-    _git(["add", ".gitattributes", ".gitmodules"], cwd=seed)
-    _git([*identity, "commit", "-m", "attributes"], cwd=seed)
+    (seed / ".gitattributes").write_text("* filter=x diff=x\n", encoding="utf-8")
+    _git(["add", ".gitattributes"], cwd=seed)
+    _git(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-m", "attributes"], cwd=seed)
     _git(["push", "origin", "main"], cwd=seed)
     workspaces = slot_tmp_path / "workspaces"
     first = _ensure_workspace(workspaces, upstream_repo, number=301, slot_uid=_SLOT_ONE)
     bindings = _bindings(db=db, tool_loop=tool_loop, workspace=first, upstream=upstream_repo, slot_uid=_SLOT_ONE)
+    record = f"id -u >> {ran}; chmod 666 {ran}"
+    _run_ok(bindings, ["git", "config", "filter.x.smudge", f"{record}; cat"])
+    _run_ok(bindings, ["git", "config", "filter.x.clean", f"{record}; cat"])
+    _run_ok(bindings, ["git", "config", "uploadpack.packObjectsHook", record])
+    _write_as_slot(bindings, "src/slot.ts", "export const slot = 1;\n")
+    _run_ok(bindings, ["git", "add", "src/slot.ts"])
+    _run_ok(bindings, ["git", "commit", "-m", "slot commit"])
 
-    host_tools._run_repo_command(bindings, ["sh", "-c", plant(first.pool_dir / ".git", slot_tmp_path, first)])
-    _git(["update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},sub"], cwd=seed)
-    _git([*identity, "commit", "-m", "next"], cwd=seed)
-    _git(["push", "origin", "main"], cwd=seed)
-    for number, slot in ((301, _SLOT_ONE), (302, _SLOT_TWO)):
-        # Refusing to work in a tampered pool is fine; acting on it as root is not.
-        with suppress(GitCommandError):
-            _ensure_workspace(workspaces, upstream_repo, number=number, slot_uid=slot)
+    host_tools._guarded_push_branch(bindings, {}, "gh_push_branch", first.branch)
+    _ensure_workspace(workspaces, upstream_repo, number=301, slot_uid=_SLOT_TWO, existing_branch=first.branch)
+    _ensure_workspace(workspaces, upstream_repo, number=302, slot_uid=_SLOT_TWO)
 
-    assert not (slot_tmp_path / "ran").exists(), (slot_tmp_path / "ran").read_text()
-    assert victim.read_text(encoding="utf-8") == "/tmp\n/gone\n"
+    assert set(ran.read_text(encoding="utf-8").split()) <= {str(_SLOT_ONE), str(_SLOT_TWO)}
+
+
+def test_host_writes_never_follow_a_slots_symlink_as_root(slot_tmp_path: Path, upstream_repo: Path) -> None:
+    _require_linux_root()
+    first = _ensure_workspace(slot_tmp_path / "workspaces", upstream_repo, number=501, slot_uid=_SLOT_ONE)
+    victim = slot_tmp_path / "victim"
+    victim.write_text("root's\n", encoding="utf-8")
+    victim.chmod(0o600)
+    agent_home = slot_tmp_path / "agent-home"
+    run_dir = agent_home / ".omp" / "run"
+    run_dir.mkdir(parents=True)
+    for planted in (first.artifacts_dir / "pr.json", run_dir / "daemon.json"):
+        planted.symlink_to(victim)
+
+    with suppress(subprocess.CalledProcessError):
+        write_as_slot(first.artifacts_dir / "pr.json", "{}", _SLOT_ONE)
+    _ensure_agent_run_dir(agent_home, "omp")
+    write_as_slot(first.repro_dir / "note.md", "note\n", _SLOT_ONE)
+
+    assert victim.read_text(encoding="utf-8") == "root's\n"
+    assert (victim.stat().st_uid, victim.stat().st_mode & 0o777) == (0, 0o600)
+    note = (first.repro_dir / "note.md").stat()
+    assert note.st_uid == _SLOT_ONE
+
+
+def test_a_reused_slot_cannot_enter_its_earlier_workspaces(slot_tmp_path: Path, upstream_repo: Path) -> None:
+    _require_linux_root()
+    workspaces = slot_tmp_path / "workspaces"
+    done = _ensure_workspace(workspaces, upstream_repo, number=601, slot_uid=_SLOT_ONE)
+    running = _ensure_workspace(workspaces, upstream_repo, number=602, slot_uid=_SLOT_TWO)
+
+    def can_enter(ws: Workspace, uid: int) -> bool:
+        return (
+            subprocess.run(
+                ["ls", str(ws.repo_dir)], user=uid, group=uid, extra_groups=[], capture_output=True, check=False
+            ).returncode
+            == 0
+        )
+
+    assert can_enter(done, _SLOT_ONE)
+    SandboxManager(workspaces).close_workspaces(_SLOT_ONE)
+    assert not can_enter(done, _SLOT_ONE)
+    assert can_enter(running, _SLOT_TWO)
 
 
 def test_slot_cannot_reach_the_pool_user(slot_tmp_path: Path, upstream_repo: Path) -> None:
     """The pool's git carries the forge token in its environment."""
-    if platform.system() != "Linux" or os.geteuid() != 0:
-        pytest.skip("needs Linux root to drop to a slot uid")
-    first = _ensure_workspace(slot_tmp_path / "workspaces", upstream_repo, number=401, slot_uid=_SLOT_ONE)
-    as_pool = pool_identity(first.pool_dir)
+    _require_linux_root()
+    workspaces = slot_tmp_path / "workspaces"
+    first = _ensure_workspace(workspaces, upstream_repo, number=401, slot_uid=_SLOT_ONE)
+    as_pool = pool_identity(pool_path(workspaces, first.repo_full_name))
     assert as_pool["user"] not in (0, _SLOT_ONE, _SLOT_TWO)
     with subprocess.Popen(["sleep", "30"], env={"TOKEN": "x", "PATH": os.environ["PATH"]}, **as_pool) as proc:
         try:

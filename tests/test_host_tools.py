@@ -185,6 +185,7 @@ def test_repo_command_env_scrubs_secrets_and_uses_workspace_cache(
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "secret-webhook")
     monkeypatch.setenv("ROBOMP_GH_PROXY_HMAC_KEY", "secret-proxy")
     monkeypatch.setenv("BUN_INSTALL_CACHE_DIR", "/data/cache/bun-cache")
+    monkeypatch.setattr("robomp.sandbox._slot_permissions_active", lambda _uid: False)
 
     bindings, loop, thread = _bindings(
         db,
@@ -889,7 +890,6 @@ def test_guarded_push_branch_rev_parse_runs_via_repo_command_and_passes_slot_uid
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(host_tools, "_run_repo_command", fake_run_repo_command)
-    monkeypatch.setattr(host_tools, "_share_git_metadata_with_slots", lambda _repo_dir, _slot_uid, **_kw: None)
     try:
         head = host_tools._guarded_push_branch(bindings, {}, "gh_push_branch", bindings.workspace.branch)
     finally:
@@ -1134,13 +1134,10 @@ def test_repro_record_advances_needs_info_when_cleanup_transport_fails(db: Datab
     assert issue and issue.state == "reproducing"
 
 
-def test_repro_record_chowns_to_slot_when_root(db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    chowns: list[tuple[Path, int, int]] = []
-    monkeypatch.setattr(host_tools, "_slot_permissions_active", lambda slot_uid: slot_uid is not None)
+def test_repro_record_writes_as_the_slot(db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    writes: list[tuple[Path, int | None]] = []
     monkeypatch.setattr(
-        "robomp.host_tools.os.chown",
-        lambda path, uid, gid: chowns.append((Path(path), uid, gid)),
-        raising=False,
+        host_tools, "write_as_slot", lambda path, _text, slot_uid, *, slot_group: writes.append((path, slot_uid))
     )
 
     bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(lambda r: httpx.Response(500)), slot_uid=2001)
@@ -1156,9 +1153,7 @@ def test_repro_record_chowns_to_slot_when_root(db: Database, tmp_path: Path, mon
             _ctx(),
         )
         assert result == "recorded"
-        files = list(bindings.workspace.repro_dir.iterdir())
-        assert len(files) == 1
-        assert chowns == [(files[0], 2001, 2001)]
+        assert [(path.parent, slot_uid) for path, slot_uid in writes] == [(bindings.workspace.repro_dir, 2001)]
     finally:
         _stop_loop(loop, t)
 
@@ -3138,9 +3133,7 @@ def test_classify_issue_renames_branch_when_slug_provided(db: Database, tmp_path
         ),
     )
     # The stub workspace's initial branch matches `_stub_workspace`.
-    pool = bindings.workspace.pool_dir
-    _init_git_repo(pool, "main")
-    _release_git("worktree", "add", "-b", bindings.workspace.branch, str(bindings.workspace.repo_dir), cwd=pool)
+    _init_git_repo(bindings.workspace.repo_dir, bindings.workspace.branch)
     try:
         tool = next(x for x in build(bindings) if x.name == "classify_issue")
         result = tool.execute(
@@ -5831,8 +5824,7 @@ def _release_bindings(
     pool = pool_path(tmp_path, "octo/widget")
     pool.parent.mkdir()
     _release_git("clone", "--branch", "main", str(bare), str(pool))
-    _release_git("checkout", "--detach", cwd=pool)
-    _release_git("worktree", "add", str(repo_dir), "main", cwd=pool)
+    _release_git("clone", "--branch", "main", str(bare), str(repo_dir))
     _release_git("config", "user.name", "robomp-bot", cwd=repo_dir)
     _release_git("config", "user.email", "robomp-bot@example.invalid", cwd=repo_dir)
     if create_fix:

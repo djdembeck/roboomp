@@ -38,12 +38,12 @@ from robomp.sandbox import (
     Workspace,
     _prepare_slot_runtime_env,
     _safe_directory_env,
-    _share_git_metadata_with_slots,
     _slot_permissions_active,
     _slot_subprocess_kwargs,
     rename_workspace_branch,
     validate_branch_slug,
     workspace_key,
+    write_as_slot,
 )
 
 log = logging.getLogger(__name__)
@@ -1124,7 +1124,6 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
         msg = f"gh-proxy rejected push: {exc.status} {exc.message}"
         _audit(bindings, tool_name, args, error=msg)
         _raise_command(msg)
-    _share_git_metadata_with_slots(repo_dir_path, bindings.slot_uid, slot_group=_slot_group(bindings))
     _audit(bindings, tool_name, args, result={"head": result.head, "branch": result.branch})
     return result.head
 
@@ -1146,7 +1145,7 @@ def _check_unconsulted_notes(
     if not notes_cfg.enabled or not notes_cfg.pre_push_advisory or notes_cfg.max_injected_notes <= 0:
         return
     repo_dir = Path(bindings.workspace.repo_dir)
-    touched = blame.changed_files_between(repo_dir, f"origin/{base}", "HEAD")
+    touched = blame.changed_files_between(repo_dir, f"origin/{base}", "HEAD", slot_uid=bindings.slot_uid)
     if not touched:
         return
     matched = notes.relevant_notes_for_paths(
@@ -1398,7 +1397,6 @@ def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
         except GitHubError as exc:
             refuse(args, f"gh-proxy rejected push: {exc.status} {exc.message}")
 
-        _share_git_metadata_with_slots(bindings.workspace.repo_dir, bindings.slot_uid, slot_group=_slot_group(bindings))
         row = bindings.db.get_release(release.key)
         if row is None:
             refuse(args, f"release state missing for {release.key}")
@@ -1532,7 +1530,8 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         bindings.db.set_issue_state(bindings.issue_key, "opened")
         needs_info_label_cleared = _remove_needs_info_label(bindings) if was_needs_info else False
         artifact = bindings.workspace.artifacts_dir / "pr.json"
-        artifact.write_text(
+        write_as_slot(
+            artifact,
             json.dumps(
                 {
                     "repo": pr.repo,
@@ -1543,7 +1542,8 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                 },
                 indent=2,
             ),
-            encoding="utf-8",
+            bindings.slot_uid,
+            slot_group=_slot_group(bindings),
         )
         result: dict[str, Any] = {"pr_number": pr.number, "url": pr.html_url}
         if needs_info_label_cleared:
@@ -1642,23 +1642,18 @@ def _build_repro_record(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command("repro_record requires 'output' (may be empty string).")
         if not isinstance(exit_code, int):
             _raise_command("repro_record requires an integer 'exit_code'.")
-        bindings.workspace.repro_dir.mkdir(parents=True, exist_ok=True)
         slug = "".join(c if c.isalnum() else "-" for c in title.lower()).strip("-")[:48] or "repro"
         ts = int(time.time())
         target = bindings.workspace.repro_dir / f"{ts}-{slug}.md"
-        target.write_text(
+        write_as_slot(
+            target,
             f"# {title}\n\n"
             f"- exit_code: {exit_code}\n"
             f"- command:\n\n```\n{command}\n```\n\n"
             f"## Output\n\n```\n{output}\n```\n",
-            encoding="utf-8",
+            bindings.slot_uid,
+            slot_group=_slot_group(bindings),
         )
-        # Single-ownership invariant: workspace files belong to the active
-        # slot. The orchestrator (root) wrote this file directly, so hand it
-        # over before the audit row lands so the agent can edit/delete it.
-        if _slot_permissions_active(bindings.slot_uid):
-            assert bindings.slot_uid is not None
-            os.chown(target, bindings.slot_uid, bindings.slot_uid)
         result: dict[str, Any] = {"path": str(target.relative_to(bindings.workspace.root))}
         if _advance_needs_info(bindings, "reproducing"):
             result["cleared_needs_info"] = True

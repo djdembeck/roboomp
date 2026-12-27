@@ -19,7 +19,7 @@ from robomp.github_client import GitHubClient, GitHubError
 from robomp.proxy.server import create_proxy_app
 from robomp.proxy_client import GitHubProxyClient
 from robomp.proxy_hmac import HEADER_SIGNATURE, HEADER_TIMESTAMP, sign
-from robomp.sandbox import workspace_key
+from robomp.sandbox import pool_path, workspace_key
 
 _HMAC = "test-hmac-key-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 _TOKEN = "ghp_test_token_value"
@@ -90,12 +90,12 @@ def upstream_repo(tmp_path: Path) -> Path:
 
 
 def _stage_workspace(cfg: Settings, upstream: Path, repo: str, number: int, branch: str) -> tuple[Path, str]:
-    """Pre-stage a pool worktree with one new commit on `branch`."""
+    """Pre-stage a checkout of the pool with one new commit on `branch`."""
     pool_dir = _stage_pool(cfg, upstream, repo)
     ws_dir = Path(cfg.workspace_root) / workspace_key(repo, number)
     ws_dir.mkdir(parents=True, exist_ok=True)
     repo_dir = ws_dir / "repo"
-    _git(["-C", str(pool_dir), "worktree", "add", "--detach", str(repo_dir), "origin/main"], ws_dir)
+    _git(["clone", "--shared", str(pool_dir), str(repo_dir)], ws_dir)
     _git(["-C", str(repo_dir), "config", "user.email", "t@t"], ws_dir)
     _git(["-C", str(repo_dir), "config", "user.name", "t"], ws_dir)
     _git(["-C", str(repo_dir), "checkout", "-b", branch], ws_dir)
@@ -916,33 +916,6 @@ async def test_git_clone_github_url_passes_scoped_token(
     assert captured["auth_url"] == "https://github.com/octo/widget.git"
 
 
-async def test_git_fetch_repairs_missing_alternate_and_bad_ref(proxy_settings: Settings, upstream_repo: Path) -> None:
-    pool_dir = Path(proxy_settings.workspace_root) / "_pool" / "octo__widget"
-    pool_dir.parent.mkdir(parents=True, exist_ok=True)
-    _git(["clone", "--filter=blob:none", str(upstream_repo), str(pool_dir)], Path(proxy_settings.workspace_root))
-
-    bad_ref = pool_dir / ".git" / "refs" / "heads" / "farm" / "bad"
-    bad_ref.parent.mkdir(parents=True, exist_ok=True)
-    bad_ref.write_text("0123456789012345678901234567890123456789\n", encoding="ascii")
-
-    alternates = pool_dir / ".git" / "objects" / "info" / "alternates"
-    alternates.write_text(str(Path(proxy_settings.workspace_root) / "missing-objects") + "\n", encoding="utf-8")
-
-    app = _build_app(proxy_settings)
-    body = b'{"repo":"octo/widget"}'
-    async with await _async_client(app) as client:
-        resp = await client.post(
-            "/gh/v1/git/fetch",
-            content=body,
-            headers={**_signed("POST", "/gh/v1/git/fetch", body), "Content-Type": "application/json"},
-        )
-
-    assert resp.status_code == 200, resp.text
-    assert Path(resp.json()["pool_dir"]) == pool_dir
-    assert not bad_ref.exists()
-    assert not alternates.exists()
-
-
 async def test_git_fetch_github_origin_uses_explicit_scoped_remote(
     proxy_settings: Settings, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1339,13 +1312,13 @@ async def test_streamed_body_above_cap_rejected_with_413(proxy_settings: Setting
 
 
 async def test_git_push_rejects_attacker_origin(proxy_settings: Settings, upstream_repo: Path) -> None:
-    """If the worktree's origin is rewritten to a non-github HTTPS URL,
+    """If the pool's origin is rewritten to a non-github HTTPS URL,
     the push endpoint MUST refuse with 400 BEFORE invoking `git push` (which
     would carry the PAT to the attacker's host)."""
     branch = "farm/abc/evil"
     repo_dir, head = _stage_workspace(proxy_settings, upstream_repo, "octo/widget", 1, branch)
-    # Simulate the agent rewriting origin inside its sandbox worktree.
-    _git(["-C", str(repo_dir), "remote", "set-url", "origin", "https://evil.example.com/octo/widget.git"], repo_dir)
+    pool = pool_path(Path(proxy_settings.workspace_root), "octo/widget")
+    _git(["-C", str(pool), "remote", "set-url", "origin", "https://evil.example.com/octo/widget.git"], repo_dir)
 
     app = _build_app(proxy_settings)
     body = (
@@ -1418,7 +1391,8 @@ async def test_git_push_rejects_origin_with_wrong_repo(proxy_settings: Settings,
     """github.com host is not enough — owner/repo MUST match the request."""
     branch = "farm/abc/mismatch"
     repo_dir, head = _stage_workspace(proxy_settings, upstream_repo, "octo/widget", 1, branch)
-    _git(["-C", str(repo_dir), "remote", "set-url", "origin", "https://github.com/attacker/other.git"], repo_dir)
+    pool = pool_path(Path(proxy_settings.workspace_root), "octo/widget")
+    _git(["-C", str(pool), "remote", "set-url", "origin", "https://github.com/attacker/other.git"], repo_dir)
 
     app = _build_app(proxy_settings)
     body = (
@@ -1714,7 +1688,10 @@ async def test_git_push_rejects_attacker_pushurl(proxy_settings: Settings, upstr
     branch = "farm/abc/pushurl"
     repo_dir, head = _stage_workspace(proxy_settings, upstream_repo, "octo/widget", 1, branch)
     _git(
-        ["-C", str(repo_dir), "remote", "set-url", "--push", "origin", "https://evil.example.com/octo/widget.git"],
+        [
+            *("-C", str(pool_path(Path(proxy_settings.workspace_root), "octo/widget"))),
+            *("remote", "set-url", "--push", "origin", "https://evil.example.com/octo/widget.git"),
+        ],
         repo_dir,
     )
 

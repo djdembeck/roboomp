@@ -7,7 +7,7 @@ Self-hosted GitHub / Forgejo bot that triages issues, fixes bugs, reviews pull r
 - **PR review** — ranks and labels incoming PRs (`[pr_review]`).
 - **Release sentinel** (opt-in, `[release] enabled = true`) — watches CI for release commits/tags, repairs failures and retags.
 
-Flow: webhook (HMAC-verified) → durable SQLite queue → async dispatcher → per-issue git worktree → `omp` RPC subprocess + audited host tools (the only surface allowed to mutate the forge).
+Flow: webhook (HMAC-verified) → durable SQLite queue → async dispatcher → per-issue git checkout → `omp` RPC subprocess + audited host tools (the only surface allowed to mutate the forge).
 ## Guided install (no manifest yet)
 
 ```sh
@@ -81,7 +81,7 @@ The shipped `docker-compose.yml` runs two hardened containers:
 - **`robomp`** — orchestrator + agents. Holds no forge token: every API call and git push goes through the proxy, signed with `ROBOMP_GH_PROXY_HMAC_KEY`.
 - **`gh-proxy`** — the only container with the PAT (`python -m robomp.proxy`); exposed only on the internal network. It pushes only to `<branch_prefix>/…` branches (`[pr_template]`, default `farm`), and to the release branch and tag only when `[release] enabled = true`.
 
-Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state, nor change the shared clone's git config or hooks. Agents run with `--no-extensions`: a pull request's own `.omp/extensions` never load. State lives in the `robomp_data` volume (`/data`).
+Each concurrent task runs under its own Linux UID slot (`[sandbox] group`, `uid_base`, `isolation`), so agents cannot read each other's workspaces or the orchestrator's state. Every checkout is a repository of its own on top of a shared clone that agents can only read; a push copies its commits into that clone, which is where the proxy pushes from. Agents run with `--no-extensions`: a pull request's own `.omp/extensions` never load. State lives in the `robomp_data` volume (`/data`).
 
 Target-repo toolchains are declared in `[toolchains]` and installed by `robomp provision`; no derived image is needed. Use the `:dev` image when native headers are required. Releases are published to GHCR by `.github/workflows/release.yml`; `docker-compose.dist.yml` consumes the published image, `docker-compose.yml` builds locally.
 
@@ -392,7 +392,7 @@ Queued runs are claimed by priority (raised by promote), then age, within each l
 
 - Webhooks are HMAC-verified; bot-authored events are ignored.
 - In proxy mode the PAT never enters the agent container.
-- Agents run in per-task UID slots and per-issue worktrees; only audited host tools touch the forge.
+- Agents run in per-task UID slots and per-issue checkouts; only audited host tools touch the forge.
 - Credentials are redacted from logs, audit rows and errors.
 - Per-author rate limits (`[rate_limit]`); maintainers (`[bot] maintainers`) may authorize implementations.
 

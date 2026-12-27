@@ -25,7 +25,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from robomp.db import Database, RepoNoteRow
-from robomp.git_ops import pool_run_kwargs
+from robomp.git_ops import _slot_subprocess_kwargs, git_env, pool_run_kwargs
 from robomp.repo_config import NotesConfig
 
 _GIT_TIMEOUT_SECONDS = 30.0
@@ -147,8 +147,10 @@ class FixDossier:
 
 
 def _run_git(
-    repo_dir: Path, args: Sequence[str], *, timeout: float = _GIT_TIMEOUT_SECONDS
+    repo_dir: Path, args: Sequence[str], *, timeout: float = _GIT_TIMEOUT_SECONDS, slot_uid: int | None = None
 ) -> subprocess.CompletedProcess[str]:
+    """Run git in the clone pool as its user, or in a checkout as `slot_uid`."""
+    in_checkout = {"env": git_env(repo_dir), **_slot_subprocess_kwargs(slot_uid)}
     return subprocess.run(
         ["git", *args],
         cwd=str(repo_dir),
@@ -158,7 +160,7 @@ def _run_git(
         errors="replace",
         timeout=timeout,
         check=False,
-        **pool_run_kwargs(repo_dir),
+        **(in_checkout if slot_uid is not None else pool_run_kwargs(repo_dir)),
     )
 
 
@@ -728,9 +730,9 @@ def render_dossier_markdown(dossier: FixDossier, *, existing_notes: Sequence[Rep
 
 
 def changed_files_between(
-    repo_dir: Path, base_ref: str, head_ref: str = "HEAD", *, triple_dot: bool = False
+    repo_dir: Path, base_ref: str, head_ref: str = "HEAD", *, triple_dot: bool = False, slot_uid: int | None = None
 ) -> tuple[str, ...]:
-    """List repo-relative files changed between `base_ref` and `head_ref`."""
+    """List repo-relative files changed between `base_ref` and `head_ref`; `slot_uid` owns a checkout."""
     sep = "..." if triple_dot else ".."
     proc = _run_git(repo_dir, ["diff", "--name-only", f"{base_ref}{sep}{head_ref}"])
     if proc.returncode != 0:

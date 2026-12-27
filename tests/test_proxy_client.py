@@ -107,7 +107,7 @@ def _stage_workspace(cfg: Settings, upstream: Path, repo: str, number: int, bran
     pool_dir = pool_path(Path(cfg.workspace_root), repo)
     pool_dir.parent.mkdir(parents=True, exist_ok=True)
     _git(["clone", str(upstream), str(pool_dir)], ws_dir)
-    _git(["-C", str(pool_dir), "worktree", "add", "--detach", str(repo_dir), "origin/main"], ws_dir)
+    _git(["clone", "--shared", str(pool_dir), str(repo_dir)], ws_dir)
     _git(["-C", str(repo_dir), "config", "user.email", "t@t"], ws_dir)
     _git(["-C", str(repo_dir), "config", "user.name", "t"], ws_dir)
     _git(["-C", str(repo_dir), "checkout", "-b", branch], ws_dir)

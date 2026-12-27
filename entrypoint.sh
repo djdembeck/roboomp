@@ -33,9 +33,8 @@ if [ -z "${ROBOMP_CONFIG+x}" ] && [ -f /config/robomp.toml ]; then
     export ROBOMP_CONFIG=/config/robomp.toml
 fi
 
-# Shared git metadata under $WORKSPACE_ROOT/_pool is intentionally group
-# writable by $SLOT_GROUP so interrupted work can resume on a different slot
-# user. Keep new files and directories compatible with that model.
+# Shared tool caches are writable by $SLOT_GROUP so every slot can fill them.
+# Keep new files and directories compatible with that model.
 umask 0002
 
 # Detect the proxy role by inspecting the command. Compose passes `command:`
@@ -61,8 +60,8 @@ for i in $(seq 1 "$MAX_SLOTS"); do
     /usr/sbin/usermod -g "$slot_user" -a -G "$SLOT_GROUP" "$slot_user"
 done
 
-# Git in the clone pools runs as this user, never as root: slots write there.
-# Its uid is the shared group's gid, which no slot has.
+# Git in the clone pools runs as this user, never as root. Its uid is the
+# shared group's gid, which no slot has.
 id -u "${SLOT_GROUP}-pool" >/dev/null 2>&1 \
     || /usr/sbin/useradd -u "$((SLOT_UID_BASE - 1))" -g "$SLOT_GROUP" -M -N -s /usr/sbin/nologin "${SLOT_GROUP}-pool"
 
@@ -70,19 +69,12 @@ if [ "$is_proxy_role" -eq 1 ]; then
     exec "$@"
 fi
 
-# Re-own a tree as root:$SLOT_GROUP with setgid group-writable dirs so every
-# slot user can share it regardless of which slot created an entry.
-share_with_slots() {
-    chown -R "root:$SLOT_GROUP" "$@"
-    find "$@" -type d -exec chmod 2770 {} +
-    find "$@" -type f -perm /111 -exec chmod 0770 {} +
-    find "$@" -type f ! -perm /111 -exec chmod 0660 {} +
-}
-
 mkdir -p "$WORKSPACE_ROOT/_pool" "$LOG_DIR"
-# SandboxManager takes the pools' config and hooks back from this group before
-# any slot runs (`_seal_pool` in src/robomp/sandbox.py).
-share_with_slots "$WORKSPACE_ROOT/_pool"
+# Slots only read the clone pools; every checkout is a repository of its own.
+chown -R "${SLOT_GROUP}-pool:$SLOT_GROUP" "$WORKSPACE_ROOT/_pool"
+chmod -R u+rwX,g+rX,g-w,o-rwx "$WORKSPACE_ROOT/_pool"
+chown "root:$SLOT_GROUP" "$WORKSPACE_ROOT/_pool"
+find "$WORKSPACE_ROOT/_pool" -type d -exec chmod g+s {} +
 chmod 0700 "$LOG_DIR"
 
 # Artifact cache: orchestrator-only store of verified build outputs; slots
