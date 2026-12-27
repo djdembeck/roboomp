@@ -108,6 +108,7 @@ _GLOBAL_SECTION_FIELDS: dict[str, dict[str, str]] = {
         "window_seconds": "rate_limit_window_seconds",
         "default": "rate_limit_default",
         "contributor": "rate_limit_contributor",
+        "pr_requests": "rate_limit_pr_requests",
         "unlimited": "rate_limit_unlimited_raw",
     },
     "question_autoclose": {

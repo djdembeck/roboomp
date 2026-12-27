@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from functools import cache, lru_cache
 from importlib import resources
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from robomp.git_ops import DirtyState
@@ -45,6 +46,7 @@ from robomp.github_client import CommentInfo, IssueIndexEntry, IssueInfo, PullRe
 from robomp.issue_index import entry_state
 from robomp.repo_config import FEATURE_TYPES, CustomLabelDimension, GateSpec, RepoProfile
 from robomp.sandbox import Workspace
+from robomp.steering import Speaker
 
 if TYPE_CHECKING:
     from robomp.worker import ReleaseTaskContext
@@ -983,12 +985,14 @@ def dirty_state_reminder(
     )
 
 
-def _render_thread(messages: tuple) -> str:
+def _render_thread(messages: tuple, standings: Mapping[str, str] = MappingProxyType({})) -> str:
     """Render a `tuple[ThreadMessage, ...]` as a markdown block for prompt embed.
 
     Duck-typed: any object with `.kind / .author / .body / .created_at` and
     optional `.path / .line / .state` works. Kept here (not in worker.py) so
     persona owns the prompt-shape.
+
+    `standings` labels lowercase logins with whose word they carry.
     """
     if not messages:
         return "(no prior conversation)"
@@ -996,6 +1000,8 @@ def _render_thread(messages: tuple) -> str:
     for m in messages:
         kind = getattr(m, "kind", "comment")
         author = getattr(m, "author", "") or "unknown"
+        if standing := standings.get(author.lower()):
+            author += f" ({standing})"
         body = getattr(m, "body", "") or ""
         ts = getattr(m, "created_at", "") or ""
         if kind in ("issue_body", "pr_body"):
@@ -1076,8 +1082,12 @@ def followup_comment(
     pr_status: str,
     pr_number: int | None = None,
     thread: tuple = (),
+    speaker: Speaker = Speaker(),
+    maintainers: frozenset[str] = frozenset(),
     profile: RepoProfile | None = None,
 ) -> str:
+    standings = {issue.author.lower(): Speaker("author").standing}
+    standings |= dict.fromkeys(maintainers, Speaker("maintainer").standing)
     return _prompt(
         "followup_comment.md",
         {
@@ -1085,7 +1095,8 @@ def followup_comment(
             "issue": issue,
             "workspace": workspace,
             "comment": comment,
-            "thread": _render_thread(thread),
+            "speaker": speaker,
+            "thread": _render_thread(thread, standings),
             "state": {"pr_status": pr_status},
             "inbound": _inbound_scope(issue, pr_number),
             "origin": _origin_scope(issue),
@@ -1136,6 +1147,7 @@ def followup_review(
     comment_body: str,
     comment_path: str,
     comment_line_range: str,
+    speaker: Speaker = Speaker(),
     profile: RepoProfile | None = None,
 ) -> str:
     return _prompt(
@@ -1150,6 +1162,7 @@ def followup_review(
                 "path": comment_path,
                 "line_range": comment_line_range,
             },
+            "speaker": speaker,
         },
         profile=profile,
         default_branch=_repo_default_branch(repo),
@@ -1279,6 +1292,7 @@ def _sample_scope(default_branch: str) -> dict[str, Any]:
             "line_range": "L1-L2",
         },
         "directive": {"body": "Sample directive", "author": "maintainer"},
+        "speaker": Speaker("author", request=3, cap=3),
         "thread": "(no prior conversation)",
         "state": {"pr_status": "no PR yet"},
         "inbound": {"kind": "issue", "number": _SAMPLE_ISSUE_NUMBER},

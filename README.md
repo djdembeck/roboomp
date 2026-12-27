@@ -145,7 +145,7 @@ Global sections (not overridable per repo):
 | `[runtime]` | `max_concurrency`, `task_timeout_seconds`, `task_timeout_hard_grace_seconds`, `request_timeout_seconds`, `event_max_retries`, `event_retry_delays`, `shutdown_drain_timeout_seconds`, `shutdown_kill_timeout_seconds`, `reclaim_workspace_caches` |
 | `[paths]` | `workspace_root`, `sqlite_path`, `log_dir`, `agent_home_dir` |
 | `[server]` | `bind_host`, `bind_port` |
-| `[rate_limit]` | `window_seconds`, `default`, `contributor`, `unlimited` |
+| `[rate_limit]` | `window_seconds`, `default`, `contributor`, `unlimited`, `pr_requests` (times an issue's author may send the bot back to its PR, default 3) |
 | `[question_autoclose]` | `enabled`, `hours`, `scan_seconds` |
 | `[issue_index]` | `sync_seconds` |
 | `[sandbox]` | `group`, `uid_base`, `isolation` |
@@ -395,6 +395,7 @@ Queued runs are claimed by priority (raised by promote), then age, within each l
 - Agents run in per-task UID slots and per-issue checkouts; only audited host tools touch the forge.
 - Credentials are redacted from logs, audit rows and errors.
 - Per-author rate limits (`[rate_limit]`); maintainers (`[bot] maintainers`) may authorize implementations.
+- Once the bot has a PR open, only maintainers, reviewer bots and the issue's author can send it back to work on it, the author `pr_requests` times. A maintainer's word wins.
 
 ## Development
 

@@ -7,13 +7,14 @@ import re
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import asdict, replace
 from typing import Any, Protocol
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from robomp import console, github_events, issue_index
+from robomp import console, github_events, issue_index, steering
 from robomp.artifact_cache import ArtifactCache
 from robomp.autoclose import AutocloseScheduler
 from robomp.backlog import recover_missed, resend_failed
@@ -350,6 +351,11 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 "authorizes_impl": decision.directive_authorizes_impl,
             }
 
+        followup = steering.follow_up(decision, payload, db, cfg)
+        if followup is not None and followup.refused:
+            reason = f"@{decision.submitter} is neither a maintainer nor the author of the issue behind this PR"
+            decision = replace(decision, decision="skip", reason=reason)
+
         if not decision.should_queue:
             log.info("skip", extra={"event": x_github_event, "reason": decision.reason})
             db.record_event(
@@ -376,16 +382,31 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 contributor=cfg.rate_limit_contributor,
             )
             since = iso_seconds_ago(cfg.rate_limit_window_seconds)
+            steered: str | None = None
+            requests: int | None = None
+            if followup is not None and followup.role == "author" and followup.pull_request is not None:
+                steered = f"{decision.repo}#{followup.pull_request}"
+                if submitter.lower() not in cfg.rate_limit_unlimited:
+                    requests = cfg.rate_limit_pr_requests
             admission = db.admit_submission(
                 delivery_id=x_github_delivery,
                 login=submitter,
                 repo=decision.repo,
                 since=since,
                 cap=cap,
+                pull_request=steered,
+                pull_request_cap=requests,
             )
+            if followup is not None:
+                speaker = steering.Speaker(followup.role, request=admission.pull_request_used, cap=requests)
+                payload = {**payload, "_robomp_speaker": asdict(speaker)}
             if not admission.accepted:
                 window = int(cfg.rate_limit_window_seconds)
-                reason = f"rate limit: @{submitter} has used {admission.used}/{cap} submissions in the last {window}s"
+                reason = (
+                    f"rate limit: @{submitter} has used all {requests} requests on {steered}"
+                    if requests is not None and admission.pull_request_used >= requests
+                    else f"rate limit: @{submitter} has used {admission.used}/{cap} submissions in the last {window}s"
+                )
                 log.info(
                     "rate_limited",
                     extra={

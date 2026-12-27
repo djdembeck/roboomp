@@ -160,7 +160,8 @@ CREATE TABLE IF NOT EXISTS submissions (
   delivery_id   TEXT PRIMARY KEY,
   login         TEXT NOT NULL,
   repo          TEXT,
-  ts            TEXT NOT NULL
+  ts            TEXT NOT NULL,
+  pull_request  TEXT           -- `<repo>#<n>` when the issue's author steered the bot's open PR
 );
 CREATE INDEX IF NOT EXISTS submissions_login_ts ON submissions(login, ts);
 
@@ -590,11 +591,17 @@ def _release_row_from_db_row(row: sqlite3.Row) -> ReleaseRow:
     )
 
 
+FINALIZED_STATES: frozenset[IssueState] = frozenset({"merged", "closed", "abandoned"})
+"""Issue states with no live work; a follow-up needs a maintainer directive to restart."""
+
+
 @dataclass(slots=True, frozen=True)
 class SubmissionAdmission:
     accepted: bool
     duplicate: bool
     used: int
+    pull_request_used: int = 0
+    """The submitter's requests on the same pull request; at its cap when that caused the rejection."""
 
 
 PendingClosureState = Literal["pending", "claimed", "closed", "cancelled"]
@@ -657,6 +664,9 @@ class Database:
             self._conn.execute("ALTER TABLE issue_index_sync ADD COLUMN scanned_to INTEGER")
         if "resent_to" not in sync_cols:
             self._conn.execute("ALTER TABLE issue_index_sync ADD COLUMN resent_to TEXT")
+        submission_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(submissions)")}
+        if "pull_request" not in submission_cols:
+            self._conn.execute("ALTER TABLE submissions ADD COLUMN pull_request TEXT")
         event_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(events)").fetchall()}
         if "model" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN model TEXT")
@@ -1967,8 +1977,13 @@ class Database:
         repo: str | None,
         since: str,
         cap: int | None,
+        pull_request: str | None = None,
+        pull_request_cap: int | None = None,
     ) -> SubmissionAdmission:
         """Atomically check a submitter's rolling cap and record this delivery.
+
+        `pull_request` also counts it against `pull_request_cap`, which never
+        refills. A delivery either cap rejects is not recorded for the other.
 
         Duplicate delivery ids are accepted without inserting a second row, so a
         webhook retry remains idempotent even after the submitter reaches the cap.
@@ -1977,6 +1992,10 @@ class Database:
         """
         normalized_login = login.lower()
         with self._txn() as conn:
+            steered = conn.execute(
+                "SELECT COUNT(*) AS n FROM submissions WHERE login=? AND pull_request=?",
+                (normalized_login, pull_request),
+            ).fetchone()["n"]
             existing = conn.execute(
                 "SELECT 1 FROM submissions WHERE delivery_id=?",
                 (delivery_id,),
@@ -1990,6 +2009,7 @@ class Database:
                     accepted=True,
                     duplicate=True,
                     used=int(row["n"]) if row is not None else 0,
+                    pull_request_used=steered,
                 )
 
             row = conn.execute(
@@ -1997,14 +2017,17 @@ class Database:
                 (normalized_login, since),
             ).fetchone()
             used = int(row["n"]) if row is not None else 0
-            if cap is not None and used >= cap:
-                return SubmissionAdmission(accepted=False, duplicate=False, used=used)
+            spent = pull_request is not None and pull_request_cap is not None and steered >= pull_request_cap
+            if spent or (cap is not None and used >= cap):
+                return SubmissionAdmission(accepted=False, duplicate=False, used=used, pull_request_used=steered)
 
             conn.execute(
-                "INSERT INTO submissions (delivery_id, login, repo, ts) VALUES (?, ?, ?, ?)",
-                (delivery_id, normalized_login, repo, _utcnow()),
+                "INSERT INTO submissions (delivery_id, login, repo, ts, pull_request) VALUES (?, ?, ?, ?, ?)",
+                (delivery_id, normalized_login, repo, _utcnow(), pull_request),
             )
-            return SubmissionAdmission(accepted=True, duplicate=False, used=used + 1)
+            return SubmissionAdmission(
+                accepted=True, duplicate=False, used=used + 1, pull_request_used=steered + (pull_request is not None)
+            )
 
     def record_submission(
         self,
@@ -2168,6 +2191,14 @@ class Database:
         return _pending_closure_from_row(row) if row is not None else None
 
     # ---- issue search index ----
+    def issue_author(self, repo: str, number: int) -> str | None:
+        """Login that opened an issue, from the local index; None if it is not indexed."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT author FROM issue_index WHERE repo=? COLLATE NOCASE AND number=?", (repo, number)
+            ).fetchone()
+        return row["author"] or None if row is not None else None
+
     def upsert_issue_index(self, entry: IssueIndexEntry) -> None:
         """Insert or refresh one issue/PR in the local search index."""
         with self._lock:

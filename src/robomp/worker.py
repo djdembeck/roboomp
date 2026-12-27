@@ -50,6 +50,7 @@ from robomp.issue_index import duplicate_candidates
 from robomp.provision import gateway_env
 from robomp.repo_config import RepoProfile
 from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
+from robomp.steering import Speaker
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +96,8 @@ class TaskInputs:
     """Runs in a light slot: native builds are blocked, and needing one raises `WorkSlotNeeded`."""
     keep_model: str | None = None
     """Model to continue with, so a moved session is not resumed by a different one."""
+    speaker: Speaker = Speaker()
+    """Who wrote the follow-up being handled."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -605,6 +608,8 @@ def _build_prompt(
             pr_status=pr_status,
             pr_number=pr_number,
             thread=thread,
+            speaker=inputs.speaker,
+            maintainers=inputs.settings.maintainers_for_repo(inputs.repo.full_name),
             profile=profile,
         )
     if task_kind == "handle_review":
@@ -628,6 +633,7 @@ def _build_prompt(
             comment_body=body,
             comment_path=path,
             comment_line_range=line_range,
+            speaker=inputs.speaker,
             profile=profile,
         )
     raise ValueError(f"unknown task kind: {task_kind!r}")

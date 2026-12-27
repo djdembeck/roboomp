@@ -306,6 +306,9 @@ class Settings(BaseSettings):
     rate_limit_default: int = Field(3, alias="ROBOMP_RATE_LIMIT_DEFAULT")
     rate_limit_contributor: int = Field(10, alias="ROBOMP_RATE_LIMIT_CONTRIBUTOR")
     rate_limit_unlimited_raw: str = Field("", alias="ROBOMP_RATE_LIMIT_UNLIMITED")
+    # How often the author of an issue may send the bot back to the pull request
+    # it opened for that issue, in total. 0 leaves that to maintainers.
+    rate_limit_pr_requests: int = Field(3, ge=0, alias="ROBOMP_RATE_LIMIT_PR_REQUESTS")
     # Logins (comma-separated, `@` prefix optional, case-insensitive) whose `@bot_login`
     # mentions are treated as authoritative directives. These accounts also
     # bypass rate limiting regardless of `author_association`.

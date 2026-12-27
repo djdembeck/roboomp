@@ -11,7 +11,7 @@ import httpx
 
 from robomp import persona
 from robomp.config import Settings
-from robomp.db import Database, IssueRow, IssueState, issue_key
+from robomp.db import FINALIZED_STATES, Database, IssueRow, IssueState, issue_key
 from robomp.git_ops import rev_parse_head
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import (
@@ -27,6 +27,7 @@ from robomp.github_client import (
 from robomp.github_events import RouteDecision
 from robomp.repo_build import resolve_repo_build
 from robomp.sandbox import GitTransport, SandboxManager, Workspace, _slot_subprocess_kwargs
+from robomp.steering import Speaker
 from robomp.worker import DirectiveInfo, ReleaseTaskContext, TaskInputs, ThreadMessage, run_task
 
 log = logging.getLogger(__name__)
@@ -91,8 +92,9 @@ def _comment_from_payload(payload: Mapping[str, Any]) -> CommentInfo:
     )
 
 
-_FINALIZED_STATES: frozenset[str] = frozenset({"merged", "closed", "abandoned"})
-"""Issue states with no live work; a follow-up needs a maintainer directive to restart."""
+def _speaker_from_payload(payload: Mapping[str, Any]) -> Speaker:
+    """Who the webhook receiver found to have written this follow-up; the least trusted if it did not say."""
+    return Speaker(**(payload.get("_robomp_speaker") or {}))
 
 
 def pickup_reaction_target(
@@ -121,9 +123,7 @@ def pickup_reaction_target(
         return "issue", number
     if decision.task == "handle_comment":
         row = db.get_issue(decision.issue_key)
-        if not has_directive and (
-            row is None or (row.state in _FINALIZED_STATES and row.classification == "duplicate")
-        ):
+        if not has_directive and (row is None or (row.state in FINALIZED_STATES and row.classification == "duplicate")):
             return None
     elif decision.task == "handle_pr_conversation":
         number = (payload.get("issue") or {}).get("number")
@@ -613,7 +613,7 @@ async def triage_issue(
                 extra={"key": key, "prs": list(closing_prs)},
             )
             return
-    elif existing.state in _FINALIZED_STATES:
+    elif existing.state in FINALIZED_STATES:
         # Reopen of a finalized issue (issues.reopened): the prior branch is
         # stale (merged/deleted), so tear the workspace down and branch afresh
         # from default — the same teardown the maintainer directive-reopen uses.
@@ -629,7 +629,7 @@ async def triage_issue(
                 await github.remove_issue_label(repo.full_name, issue.number, existing.classification)
             except GitHubError as exc:
                 log.warning("stale primary label removal failed", extra={"key": key, "err": str(exc)})
-    recorded_branch = existing.branch if existing is not None and existing.state not in _FINALIZED_STATES else None
+    recorded_branch = existing.branch if existing is not None and existing.state not in FINALIZED_STATES else None
     db.upsert_issue(key=key, repo=repo.full_name, number=issue.number, state="reproducing")
     clone_url = repo.clone_url
     workspace = await _prepare_workspace(
@@ -851,7 +851,7 @@ async def handle_comment(
         await run_task(task_kind="triage_issue", inputs=inputs, directive=directive)
         return
 
-    if existing.state in _FINALIZED_STATES:
+    if existing.state in FINALIZED_STATES:
         if directive is None:
             log.info("skip: comment on finalized issue", extra={"key": key, "state": existing.state})
             if existing.classification == "duplicate":
@@ -937,6 +937,7 @@ async def handle_comment(
         attempts=attempts,
         slot_uid=slot_uid,
         artifact_cache=sandbox.artifact_cache,
+        speaker=_speaker_from_payload(payload),
     )
     directive = await _attach_thread(github, directive, repo.full_name, issue.number, is_pr=False)
     await run_task(task_kind="handle_comment", inputs=inputs, comment=comment, directive=directive)
@@ -1038,6 +1039,7 @@ async def handle_review(
         attempts=attempts,
         slot_uid=slot_uid,
         artifact_cache=sandbox.artifact_cache,
+        speaker=_speaker_from_payload(payload),
     )
     await run_task(
         task_kind="handle_review",
@@ -1089,7 +1091,7 @@ async def handle_pr_conversation(
     if issue_row is not None and issue_row.state == "reviewing":
         log.info("skip: incoming PR conversation unsupported", extra={"key": issue_row.key, "pr": pr_number})
         return
-    if issue_row is not None and issue_row.state in _FINALIZED_STATES:
+    if issue_row is not None and issue_row.state in FINALIZED_STATES:
         if directive is None:
             log.info("skip: pr-conversation on finalized issue", extra={"key": issue_row.key, "state": issue_row.state})
             # Still acknowledge so the reporter knows the bot saw it.
@@ -1193,6 +1195,7 @@ async def handle_pr_conversation(
         attempts=attempts,
         slot_uid=slot_uid,
         artifact_cache=sandbox.artifact_cache,
+        speaker=_speaker_from_payload(payload),
     )
     thread: tuple[ThreadMessage, ...] = ()
     if directive is None:
