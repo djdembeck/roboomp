@@ -734,7 +734,7 @@ def changed_files_between(
 ) -> tuple[str, ...]:
     """List repo-relative files changed between `base_ref` and `head_ref`; `slot_uid` owns a checkout."""
     sep = "..." if triple_dot else ".."
-    proc = _run_git(repo_dir, ["diff", "--name-only", f"{base_ref}{sep}{head_ref}"])
+    proc = _run_git(repo_dir, ["diff", "--name-only", f"{base_ref}{sep}{head_ref}"], slot_uid=slot_uid)
     if proc.returncode != 0:
         return ()
     return tuple(dict.fromkeys(line.strip() for line in proc.stdout.splitlines() if line.strip()))

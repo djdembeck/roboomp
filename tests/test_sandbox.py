@@ -1044,35 +1044,7 @@ def test_ensure_workspace_invokes_slot_chown(
     assert calls == [(ws.root, 2001)]
 
 
-def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(
-    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    owned: dict[Path, tuple[int, int]] = {}
-    runtime_paths: list[Path] = []
-    real_chown = _chown_workspace
-
-    def record_chown(ws_root: Path, slot_uid: int | None) -> None:
-        assert slot_uid is not None
-        paths = [
-            ws_root / ".omp-tmp",
-            ws_root / ".omp-xdg" / "data",
-            ws_root / ".omp-xdg" / "data" / "omp",
-            ws_root / ".omp-xdg" / "state",
-            ws_root / ".omp-xdg" / "state" / "omp",
-            ws_root / ".omp-xdg" / "cache",
-            ws_root / ".omp-xdg" / "cache" / "omp",
-            ws_root / ".omp-xdg" / "cache" / "bun-install",
-        ]
-        runtime_paths.extend(paths)
-        for path in paths:
-            assert path.is_dir()
-            owned[path] = (slot_uid, slot_uid)
-        # Same rationale as test_ensure_workspace_invokes_slot_chown: hand
-        # the tree to the slot so the subsequent `git config` works under
-        # real slot permissions in CI.
-        real_chown(ws_root, slot_uid)
-
-    monkeypatch.setattr("robomp.sandbox._chown_workspace", record_chown)
+def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(tmp_path: Path, upstream_repo: Path) -> None:
     profile = RepoProfile(
         workspace=WorkspaceConfig(
             private_caches=(PrivateCacheSpec(name="bun", relpath="bun-install", env="BUN_INSTALL_CACHE_DIR"),)
@@ -1091,18 +1063,12 @@ def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(
         author_email="robomp-bot@example.invalid",
     )
 
-    assert runtime_paths
-    assert set(runtime_paths) == {
-        ws.root / ".omp-tmp",
-        ws.root / ".omp-xdg" / "data",
-        ws.root / ".omp-xdg" / "data" / "omp",
-        ws.root / ".omp-xdg" / "state",
-        ws.root / ".omp-xdg" / "state" / "omp",
-        ws.root / ".omp-xdg" / "cache",
-        ws.root / ".omp-xdg" / "cache" / "omp",
-        ws.root / ".omp-xdg" / "cache" / "bun-install",
-    }
-    assert set(owned.values()) == {(2001, 2001)}
+    xdg = ws.root / ".omp-xdg"
+    runtime = [ws.root / ".omp-tmp", *(xdg / base / "omp" for base in ("data", "state", "cache"))]
+    owner = 2001 if platform.system() == "Linux" and os.geteuid() == 0 else os.geteuid()
+    for path in (*runtime, xdg / "cache" / "bun-install", ws.repro_dir, ws.repo_dir / ".git"):
+        assert path.is_dir()
+        assert path.stat().st_uid == owner, path
 
 
 def test_ensure_workspace_uses_profile_branch_prefix(tmp_path: Path, upstream_repo: Path) -> None:
@@ -2152,8 +2118,52 @@ def test_resuming_ignores_a_branch_of_another_issue(tmp_path: Path, upstream_rep
     victim = _ensure(mgr, upstream_repo, 20).branch
     ws = _ensure(mgr, upstream_repo, 21)
     _git(["checkout", "-b", victim], cwd=ws.repo_dir)
+    _commit(ws.repo_dir, "scratch.txt")
 
-    assert _ensure(mgr, upstream_repo, 21).branch == ws.branch
+    again = _ensure(mgr, upstream_repo, 21)
+    assert again.branch == ws.branch
+    # A push sends HEAD, so HEAD has to be on that branch too.
+    assert not (again.repo_dir / "scratch.txt").exists()
+
+
+def test_a_reopened_issue_starts_from_the_default_branch(tmp_path: Path, upstream_repo: Path) -> None:
+    from robomp.git_ops import push as git_push
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure(mgr, upstream_repo, 21)
+    old = _commit(ws.repo_dir, "old.txt")
+    pool = mgr.pool_path("octo/widget")
+    git_push(ws.repo_dir, pool_dir=pool, branch=ws.branch, expected_head=old, token=None)
+    mgr.remove_workspace(repo="octo/widget", number=21)
+
+    again = _ensure(mgr, upstream_repo, 21)
+
+    assert again.branch == ws.branch
+    assert _head(again.repo_dir) == _head(tmp_path / "seed")
+    # The new work may replace the branch it left behind.
+    new = _commit(again.repo_dir, "new.txt")
+    assert git_push(again.repo_dir, pool_dir=pool, branch=ws.branch, expected_head=new, token=None).head == new
+
+
+def test_push_refuses_to_replace_commits_only_the_pool_has_seen(tmp_path: Path, upstream_repo: Path) -> None:
+    """Another task's fetch must not vouch for a maintainer's push this checkout never saw."""
+    from robomp.git_ops import push as git_push
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    pool = mgr.pool_path("octo/widget")
+    ws = _ensure(mgr, upstream_repo, 21)
+    mine = _commit(ws.repo_dir, "mine.txt")
+    git_push(ws.repo_dir, pool_dir=pool, branch=ws.branch, expected_head=mine, token=None)
+    seed = tmp_path / "seed"
+    _git(["fetch", "origin", ws.branch], cwd=seed)
+    _git(["checkout", "-b", "theirs", "FETCH_HEAD"], cwd=seed)
+    _commit(seed, "maintainer.txt")
+    _git(["push", "origin", f"theirs:{ws.branch}"], cwd=seed)
+    _ensure(mgr, upstream_repo, 22)
+
+    amended = _commit(ws.repo_dir, "more.txt")
+    with pytest.raises(GitCommandError):
+        git_push(ws.repo_dir, pool_dir=pool, branch=ws.branch, expected_head=amended, token=None)
 
 
 @pytest.mark.parametrize("leftover", ["interrupted", "worktree"])

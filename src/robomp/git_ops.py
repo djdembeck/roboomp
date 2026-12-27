@@ -914,10 +914,18 @@ def push(
     """
     head = _verified_head(repo_dir, expected_head, slot_uid)
     _import_commits(repo_dir, pool_dir, head, slot_uid)
-    # Probe the pool's remote-tracking ref. Missing → first push; we pin the
+    # Probe the checkout's remote-tracking ref: other tasks refresh the pool's,
+    # which would vouch for commits this one never saw. Missing → first push; we pin the
     # lease to the empty value so the push only succeeds if origin still has
     # no `<branch>`. Present → pin to that SHA.
-    probe = _run_pool_git(["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], pool_dir)
+    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
+    probe = _run_git(
+        ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
+        cwd=repo_dir,
+        token=None,
+        safe_directory=repo_dir if slot_kwargs else None,
+        **slot_kwargs,
+    )
     expected_remote = probe.stdout.strip() if probe.returncode == 0 else ""
     _push_from_pool(
         pool_dir,

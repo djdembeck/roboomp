@@ -57,6 +57,7 @@ import stat
 import subprocess
 import threading
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -633,19 +634,23 @@ def _prepare_slot_runtime_env(
             segments.extend(part for part in base_path.split(os.pathsep) if part)
             segments.extend(str(p) for p in append_dirs)
             env["PATH"] = os.pathsep.join(segments)
-    missing = [path for path in needed if not path.is_dir()]
-    if missing and _slot_permissions_active(slot_uid):
-        # The slot may be running and owns `.omp-xdg`, so it creates them, not root.
+    _mkdirs_as_slot(needed, slot_uid)
+    return env
+
+
+def _mkdirs_as_slot(paths: Iterable[Path], slot_uid: int | None, *, slot_group: str = "omp") -> None:
+    """Create directories below a workspace's entries, which their slot owns and may have replaced by symlinks."""
+    missing = [path for path in paths if not path.is_dir()]
+    if not _slot_permissions_active(slot_uid):
+        for path in missing:
+            path.mkdir(parents=True, exist_ok=True)
+    elif missing:
         subprocess.run(
             ["mkdir", "-p", "--", *map(str, missing)],
             check=True,
             timeout=_DEFAULT_SANDBOX_SUBPROCESS_TIMEOUT,
-            **_slot_subprocess_kwargs(slot_uid),
+            **_slot_subprocess_kwargs(slot_uid, slot_group=slot_group),
         )
-    else:
-        for path in missing:
-            path.mkdir(parents=True, exist_ok=True)
-    return env
 
 
 def write_as_slot(path: Path, text: str, slot_uid: int | None, *, slot_group: str = "omp") -> None:
@@ -667,15 +672,17 @@ def write_as_slot(path: Path, text: str, slot_uid: int | None, *, slot_group: st
     )
 
 
-def _provision_runtime_dirs(ws_root: Path, *, workspace_config: WorkspaceConfig | None = None) -> None:
-    """Create the runtime dirs that ``_chown_workspace`` will hand to the slot.
+def _provision_runtime_dirs(
+    ws_root: Path,
+    *,
+    workspace_config: WorkspaceConfig | None = None,
+    slot_uid: int | None = None,
+    slot_group: str = "omp",
+) -> None:
+    """Create the per-workspace XDG tree and every configured private cache, owned by the slot.
 
-    Runs immediately before ``_chown_workspace`` so the recursive chown sweep
-    picks up ``.omp-tmp``, the per-workspace XDG tree and every configured
-    private cache. Without this, ``_prepare_slot_runtime_env`` would create
-    them later from the orchestrator process — leaving root-owned cache roots
-    that tools cannot chmod/utime, the original source of the recurring
-    permission failures.
+    Runs once ``_chown_workspace`` has opened the workspace, with ``.omp-tmp``
+    and ``.omp-xdg`` themselves already handed over.
 
     Symlink-safe on ``.omp-tmp`` (replaces a planted non-directory in place).
     """
@@ -690,13 +697,10 @@ def _provision_runtime_dirs(ws_root: Path, *, workspace_config: WorkspaceConfig 
     tmpdir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     xdg_root = ws_root / ".omp-xdg"
-    for sub in ("data", "state", "cache"):
-        base = xdg_root / sub
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "omp").mkdir(parents=True, exist_ok=True)
+    needed = [xdg_root / sub / "omp" for sub in ("data", "state", "cache")]
     if workspace_config is not None:
-        for pc in workspace_config.private_caches:
-            (xdg_root / "cache" / pc.relpath).mkdir(parents=True, exist_ok=True)
+        needed += [xdg_root / "cache" / pc.relpath for pc in workspace_config.private_caches]
+    _mkdirs_as_slot(needed, slot_uid, slot_group=slot_group)
 
 
 def _close_workspace(ws_root: Path) -> None:
@@ -1020,7 +1024,7 @@ class SandboxManager:
     def _enter_workspace(
         self,
         ws_root: Path,
-        dirs: Iterable[Path],
+        session_dir: Path,
         *,
         profile: RepoProfile,
         slot_uid: int | None,
@@ -1031,9 +1035,10 @@ class SandboxManager:
         Returns the directory to run git in: `repo`, or a fresh `repo.new`
         that becomes `repo` once the checkout is complete.
         """
-        for path in dirs:
-            path.mkdir(parents=True, exist_ok=True)
-        _provision_runtime_dirs(ws_root, workspace_config=profile.workspace)
+        for path in (session_dir, *(ws_root / name for name in ("context", "artifacts", ".omp-tmp", ".omp-xdg"))):
+            if path.is_symlink():
+                path.unlink()
+            path.mkdir(exist_ok=True)
         fresh = ws_root / "repo.new"
         for stale in (fresh, ws_root / "repo") if new_checkout else (fresh,):
             if stale.is_symlink() or stale.is_file():
@@ -1043,6 +1048,10 @@ class SandboxManager:
         if new_checkout:
             fresh.mkdir()
         _chown_workspace(ws_root, slot_uid)
+        _provision_runtime_dirs(
+            ws_root, workspace_config=profile.workspace, slot_uid=slot_uid, slot_group=self._slot_group
+        )
+        _mkdirs_as_slot([ws_root / "context" / "repro"], slot_uid, slot_group=self._slot_group)
         return fresh if new_checkout else ws_root / "repo"
 
     def close_workspaces(self, slot_uid: int | None = None) -> None:
@@ -1056,9 +1065,11 @@ class SandboxManager:
         for entry in self.root.iterdir():
             if entry == self.pool or not entry.is_dir():
                 continue
-            gid = entry.stat().st_gid
-            if gid == slot_uid or (slot_uid is None and gid != 0):
-                _close_workspace(entry)
+            # A closed issue's workspace can be deleted meanwhile.
+            with suppress(FileNotFoundError):
+                gid = entry.stat().st_gid
+                if gid == slot_uid or (slot_uid is None and gid != 0):
+                    _close_workspace(entry)
 
     # ---- per-issue workspace ----
     def workspace_root(self, repo: str, number: int | str) -> Path:
@@ -1136,18 +1147,20 @@ class SandboxManager:
                     )
                     candidates = ["FETCH_HEAD"]
                 else:
-                    # A branch that was pushed before holds commits to continue
-                    # from; starting from the default branch would lose them.
-                    pushed = self._pool_commit(pool, f"{origin}/{branch}")
-                    base = branch if pushed or existing_branch else default_branch
-                    self.transport.fetch_base_ref(repo=repo, pool_dir=pool, ref=base)
-                    candidates = [f"{origin}/{branch}", f"{origin}/{default_branch}"]
+                    # A branch the caller names holds commits to continue from;
+                    # starting from the default branch would lose them. Without
+                    # one this is fresh work, even if a finished run of the same
+                    # issue left a branch of the generated name on origin.
+                    continued = existing_branch is not None or recorded_branch is not None
+                    self.transport.fetch_base_ref(repo=repo, pool_dir=pool, ref=branch if continued else default_branch)
+                    candidates = [f"{origin}/{branch}"] if continued else []
+                    candidates.append(f"{origin}/{default_branch}")
                 start = next((sha for rev in candidates if (sha := self._pool_commit(pool, rev))), None)
                 if start is None:
                     raise GitCommandError(["git", "rev-parse", candidates[-1]], 128, "", "no commit to start from")
             work_dir = self._enter_workspace(
                 ws_root,
-                (session_dir, context_dir / "repro", artifacts_dir),
+                session_dir,
                 profile=profile,
                 slot_uid=slot_uid,
                 new_checkout=not resumed,
@@ -1186,7 +1199,8 @@ class SandboxManager:
 
         A rename may not have reached the caller. The slot writes HEAD though,
         and the push goes to this branch, so only the issue's own
-        `<prefix>/<hex>/` names are taken from it.
+        `<prefix>/<hex>/` names are taken from it. On any other branch the
+        checkout goes back to `expected`, because a push sends HEAD.
         """
         symref = ["git", "symbolic-ref", "--quiet", "--short", "HEAD"]
         current = _safe_run(
@@ -1208,7 +1222,10 @@ class SandboxManager:
             found,
             "checkout" if same_issue else "mapping",
         )
-        return found if same_issue else expected
+        if same_issue:
+            return found
+        _slot_git(["checkout", "-q", expected], repo_dir, slot_uid, slot_group=self._slot_group)
+        return expected
 
     def ensure_release_workspace(
         self,
@@ -1249,7 +1266,7 @@ class SandboxManager:
                 )
             work_dir = self._enter_workspace(
                 ws_root,
-                (session_dir, context_dir / "repro", artifacts_dir),
+                session_dir,
                 profile=profile,
                 slot_uid=slot_uid,
                 new_checkout=not resumed,
