@@ -38,6 +38,33 @@ _REFACTOR_PREFIX_RE = re.compile(r"^(?:refactor|style|chore|format|lint)(?:\([^)
 _FOLLOWS_PR_RE = re.compile(r"\b(?:follows|follow-?up\s+to|after|supersedes|replaces)\s+#(\d+)\b", re.IGNORECASE)
 _CLOSING_ISSUE_RE = re.compile(r"\b(?:fixes|closes|resolves)\s+#(\d+)\b", re.IGNORECASE)
 _MERGE_PR_RE = re.compile(r"\bMerge\s+(?:pull request|PR)\s+#(\d+)\b", re.IGNORECASE)
+_MERGE_PREFIX_RE = re.compile(r"^merge\s+(?:pull\s+request|pr)\s+#\d+(?:\s+from\s+\S+)?:?\s*", re.IGNORECASE)
+_CONVENTIONAL_PREFIX_RE = re.compile(r"^[a-z]+(?:\([^)]*\))?!?:\s*", re.IGNORECASE)
+_BACKTICK_ID_RE = re.compile(r"`([A-Za-z_$][A-Za-z0-9_.$-]{2,64})`")
+_GENERIC_IDENTIFIERS = frozenset(
+    {
+        "omp",
+        "git",
+        "bun",
+        "npm",
+        "node",
+        "cargo",
+        "rustc",
+        "pytest",
+        "python",
+        "bash",
+        "zsh",
+        "true",
+        "false",
+        "null",
+        "none",
+        "undefined",
+        "main",
+        "master",
+        "head",
+        "origin",
+    }
+)
 _TOKEN_RE = re.compile(r"[a-z0-9_]{4,}")
 _STOPWORDS = frozenset(
     {
@@ -386,7 +413,30 @@ def _count_hotspot_fixes(repo_dir: Path, fix_sha: str, paths: Sequence[str], *, 
 
 
 def _significant_tokens(text: str) -> set[str]:
-    return {tok for tok in _TOKEN_RE.findall(text.lower()) if tok not in _STOPWORDS}
+    return {tok for tok in _TOKEN_RE.findall(text.lower()) if tok not in _STOPWORDS and not tok.isdigit()}
+
+
+def _strip_commit_prefix(subject: str) -> str:
+    text = _MERGE_PREFIX_RE.sub("", subject.strip())
+    return _CONVENTIONAL_PREFIX_RE.sub("", text).strip()
+
+
+def _has_issue_ref(text: str, number: int) -> bool:
+    return bool(re.search(rf"(?<!\d)#{number}(?!\d)", text))
+
+
+def _code_identifiers(text: str) -> set[str]:
+    out: set[str] = set()
+    for match in _BACKTICK_ID_RE.finditer(text):
+        ident = match.group(1)
+        if "/" in ident or ident.lower() in _GENERIC_IDENTIFIERS:
+            continue
+        out.add(ident.lower())
+    return out
+
+
+def _path_mentioned(path: str, normalized_text: str) -> bool:
+    return bool(re.search(rf"(?<![A-Za-z0-9_./-]){re.escape(path)}(?![A-Za-z0-9_./-])", normalized_text))
 
 
 def _find_superseded_roboomp_prs(
@@ -400,22 +450,51 @@ def _find_superseded_roboomp_prs(
     closing_issues: Sequence[int],
     fix_timestamp: int,
 ) -> tuple[SupersededPrEvidence, ...]:
-    """Cross-link recently closed-unmerged bot PRs likely superseded by this fix."""
+    """Cross-link recently closed-unmerged bot PRs likely superseded by this fix.
+
+    Matches only on high-precision evidence:
+    1. Direct link: the unmerged PR tracked one of `closing_issues`, references
+       one of `closing_issues` on a word boundary, or is cited by `fix_body`.
+    2. Exact code-file overlap in the PR body paired with semantic confirmation
+       (>=2 shared non-path subject tokens, or >=1 shared backticked identifier).
+    """
     anchor = datetime.fromtimestamp(fix_timestamp, UTC) if fix_timestamp > 0 else datetime.now(UTC)
     since = (anchor - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
     candidates = db.recent_unmerged_prs_by_author(repo, author=bot_login, since=since, limit=30)
     if not candidates:
         return ()
-    fix_tokens = _significant_tokens(f"{fix_subject}\n{fix_body}\n{' '.join(code_files)}")
-    issue_tags = {f"#{n}" for n in closing_issues}
+
+    closing_set = set(closing_issues)
+    fix_ref_text = f"{fix_subject}\n{fix_body}"
+    fix_subject_tokens = _significant_tokens(_strip_commit_prefix(fix_subject))
+    fix_identifiers = _code_identifiers(fix_ref_text)
+    norm_code_files = tuple(p.replace("\\", "/").strip() for p in code_files if p.strip())
+
     matches: list[SupersededPrEvidence] = []
     for pr in candidates:
-        pr_text = f"{pr.title}\n{pr.body[:1200]}"
-        same_issue = bool(issue_tags and any(tag in pr_text for tag in issue_tags))
-        overlap = len(fix_tokens & _significant_tokens(pr_text))
-        if not same_issue and overlap < 3:
-            continue
+        pr_text = f"{pr.title}\n{pr.body[:2500]}"
         origin = db.find_issue_by_pr(repo, pr.number)
+
+        direct_link = bool(
+            (origin is not None and origin.number in closing_set)
+            or any(_has_issue_ref(pr_text, n) for n in closing_set)
+            or _has_issue_ref(fix_ref_text, pr.number)
+        )
+
+        semantic_match = False
+        if not direct_link and norm_code_files:
+            pr_body_norm = pr.body[:2500].replace("\\", "/")
+            matched_paths = [p for p in norm_code_files if _path_mentioned(p, pr_body_norm)]
+            if matched_paths:
+                path_tokens = _significant_tokens(" ".join(matched_paths))
+                pr_title_tokens = _significant_tokens(_strip_commit_prefix(pr.title)) - path_tokens
+                shared_subject = (fix_subject_tokens - path_tokens) & pr_title_tokens
+                shared_ids = fix_identifiers & _code_identifiers(pr_text)
+                semantic_match = len(shared_subject) >= 2 or bool(shared_ids)
+
+        if not direct_link and not semantic_match:
+            continue
+
         key = origin.key if origin is not None else f"{repo}#{pr.number}"
         comments = tuple(db.human_comments_for_issue(key, bot_login=bot_login, limit=4))
         matches.append(

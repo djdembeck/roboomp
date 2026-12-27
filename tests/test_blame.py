@@ -264,6 +264,96 @@ def test_superseded_unmerged_bot_pr_cross_links_comments(tmp_path: Path, db: Dat
     assert "top-level" in dossier.superseded_roboomp_prs[0].comments[0][1]
 
 
+def test_superseded_pr_matcher_rejects_unrelated_and_matches_path_plus_symbol(tmp_path: Path, db: Database) -> None:
+    repo = _init_repo(tmp_path)
+    _commit(
+        repo,
+        {
+            "packages/ai/src/auth-gateway/http.ts": "export function retryDelay() { return 1; }\n",
+            "packages/ai/src/providers/anthropic.ts": "export function cleanTools(x: any) { return x; }\n",
+        },
+        "feat(ai): init",
+        days_ago=120,
+    )
+    # Unrelated fix in the same auth-gateway file (`http.ts`) — must NOT match PR #601.
+    gateway_fix = _commit(
+        repo,
+        {"packages/ai/src/auth-gateway/http.ts": "export function retryDelay() { return 2; }\n"},
+        "fix(ai): forward provider retry wait on auth-gateway\n\nFixes #60",
+        days_ago=0,
+    )
+    # Unlinked fix (no Fixes #N) touching anthropic.ts with shared `$filter` identifier — MUST match PR #602.
+    anthropic_fix = _commit(
+        repo,
+        {"packages/ai/src/providers/anthropic.ts": "export function cleanTools(x: any) { return [x]; }\n"},
+        "fix(ai): skip tools with invalid `$filter` top-level key",
+        days_ago=0,
+    )
+
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for number, title, body in (
+        (
+            601,
+            "fix(ai): rejected structured output on gateway openai routes",
+            "## Cause\n`packages/ai/src/auth-gateway/http.ts` dropped schema.\nFixes #600",
+        ),
+        (
+            602,
+            "fix(ai): omitted tools with unsupported anthropic schema",
+            "## Repro\nTool with `$filter` in `packages/ai/src/providers/anthropic.ts` returned 400.",
+        ),
+        (
+            603,
+            "fix(coding-agent): unrelated fix mentioning packages/ai and gateway",
+            "## Cause\nTouches packages/coding-agent/src/tools/bash.ts on gateway retry.",
+        ),
+    ):
+        db.upsert_issue_index(
+            IssueIndexEntry(
+                repo="octo/widget",
+                number=number,
+                is_pull_request=True,
+                title=title,
+                body=body,
+                state="closed",
+                state_reason="",
+                merged_at="",
+                author="robomp-bot",
+                labels=("fix",),
+                comments=0,
+                created_at=now_iso,
+                updated_at=now_iso,
+                html_url=f"https://github.com/octo/widget/pull/{number}",
+            )
+        )
+
+    # `#60` must not match `#600`, and same-file `http.ts` + path-word `gateway` must not match #601 or #603.
+    gateway_dossier = build_fix_dossier(
+        repo,
+        "octo/widget",
+        gateway_fix,
+        db=db,
+        bot_login="robomp-bot",
+        config=NotesConfig(recent_days_threshold=30),
+    )
+    assert gateway_dossier is not None
+    assert gateway_dossier.superseded_roboomp_prs == ()
+    assert gateway_dossier.trigger_reason is None
+
+    # Exact path `packages/ai/src/providers/anthropic.ts` + shared backticked `$filter` matches PR #602 only.
+    anthropic_dossier = build_fix_dossier(
+        repo,
+        "octo/widget",
+        anthropic_fix,
+        db=db,
+        bot_login="robomp-bot",
+        config=NotesConfig(recent_days_threshold=30),
+    )
+    assert anthropic_dossier is not None
+    assert [pr.number for pr in anthropic_dossier.superseded_roboomp_prs] == [602]
+    assert anthropic_dossier.trigger_reason == "superseded_roboomp_pr"
+
+
 def test_low_signal_ancient_fix_and_test_only_fix(tmp_path: Path, db: Database) -> None:
     repo = _init_repo(tmp_path)
     _commit(repo, {"src/old.py": "VAL = 1\n"}, "feat: initial constant", days_ago=180)
