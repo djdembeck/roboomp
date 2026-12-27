@@ -1030,12 +1030,17 @@ class SandboxManager:
         pr_head_ref: str | None = None,
         pr_head_sha: str | None = None,
         pr_head_same_repo: bool = False,
+        recorded_branch: str | None = None,
         author_name: str,
         author_email: str,
         slot_uid: int | None = None,
         profile: RepoProfile | None = None,
     ) -> Workspace:
-        """Create or resume a per-issue worktree."""
+        """Create or resume a per-issue worktree.
+
+        `recorded_branch` is the branch an earlier run left this issue on. A
+        checkout that has to be recreated returns to it if the pool still has it.
+        """
         with self._repo_lock(repo):
             if pr_head is not None and existing_branch is not None:
                 raise ValueError("ensure_workspace accepts either pr_head or existing_branch, not both")
@@ -1050,10 +1055,15 @@ class SandboxManager:
             profile = profile if profile is not None else self._profile(repo)
             slot_group = self._slot_group
 
+            if recorded_branch is not None:
+                known = _safe_run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{recorded_branch}"], cwd=pool)
+                if known.returncode != 0:
+                    recorded_branch = None
             branch = (
                 f"review/pr-{pr_head}"
                 if pr_head is not None
                 else existing_branch
+                or recorded_branch
                 or make_branch(
                     issue_number=number,
                     title=title,
@@ -1074,6 +1084,7 @@ class SandboxManager:
                 else:
                     (gitdir / "locked").write_text(_WORKTREE_LOCK_REASON, encoding="utf-8")
             workspace_prepared = False
+            on_own_branch = False
             slot_git_kwargs = _slot_subprocess_kwargs(slot_uid, slot_group=slot_group)
             slot_git_env: dict[str, str] | None = None
             if repo_exists:
@@ -1114,6 +1125,7 @@ class SandboxManager:
                         # start point; fail instead so the event retries.
                         raise GitCommandError(probe, check.returncode, check.stdout, check.stderr)
                     if check.returncode == 0:
+                        on_own_branch = True
                         _worktree_add(
                             ["git", "worktree", "add", str(repo_dir), branch],
                             pool=pool,
@@ -1136,9 +1148,10 @@ class SandboxManager:
                             repo_dir=repo_dir,
                         )
                 if unregistered.exists():
-                    # Keep the old files, which may hold uncommitted edits, except
-                    # for a review: its head may have moved on since.
-                    if pr_head is None:
+                    # Keep the old files, which may hold uncommitted edits, but only
+                    # on the branch they came from: on any other base they would
+                    # show up as edits that revert everything merged since.
+                    if on_own_branch:
                         (repo_dir / ".git").replace(unregistered / ".git")
                         shutil.rmtree(repo_dir)
                         unregistered.rename(repo_dir)

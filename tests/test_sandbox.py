@@ -2395,6 +2395,41 @@ def test_ensure_workspace_rebuilds_lost_metadata_and_keeps_work(
         assert _ensure(mgr, upstream_repo, 22).branch == other.branch
 
 
+def _advance_upstream(tmp_path: Path, upstream_repo: Path) -> None:
+    clone = tmp_path / "advance"
+    _git(["clone", str(upstream_repo), str(clone)], cwd=tmp_path)
+    (clone / "merged-since.txt").write_text("new", encoding="utf-8")
+    _git(["add", "."], cwd=clone)
+    _git(["-c", "user.name=u", "-c", "user.email=u@e", "commit", "-m", "merged since"], cwd=clone)
+    _git(["push", "origin", "HEAD:main"], cwd=clone)
+
+
+@pytest.mark.parametrize("branch_survives", [True, False])
+def test_rebuild_never_puts_old_files_on_a_newer_base(
+    tmp_path: Path, upstream_repo: Path, branch_survives: bool
+) -> None:
+    # Triage renames the branch, so the generated name no longer finds it.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure(mgr, upstream_repo, 21)
+    renamed = "farm/abc/renamed-by-triage"
+    _git(["branch", "-m", renamed], cwd=ws.repo_dir)
+    (ws.repo_dir / "draft.txt").write_text("not committed", encoding="utf-8")
+    pool = mgr.pool_path("octo/widget")
+    shutil.rmtree(pool / ".git" / "worktrees" / "repo")
+    if not branch_survives:
+        _git(["-C", str(pool), "branch", "-D", renamed], cwd=tmp_path)
+    _advance_upstream(tmp_path, upstream_repo)
+
+    again = _ensure(mgr, upstream_repo, 21, recorded_branch=renamed)
+
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=again.repo_dir, capture_output=True, text=True, check=True
+    ).stdout
+    assert " D merged-since.txt" not in status.splitlines()
+    assert status.split() == (["??", "draft.txt"] if branch_survives else [])
+    assert (again.branch == renamed) is branch_survives
+
+
 def test_remove_workspace_frees_the_path_and_branch(tmp_path: Path, upstream_repo: Path) -> None:
     mgr = SandboxManager(tmp_path / "workspaces")
     ws = _ensure(mgr, upstream_repo, 21)

@@ -627,10 +627,12 @@ async def triage_issue(
                 await github.remove_issue_label(repo.full_name, issue.number, existing.classification)
             except GitHubError as exc:
                 log.warning("stale primary label removal failed", extra={"key": key, "err": str(exc)})
+    recorded_branch = existing.branch if existing is not None and existing.state not in _FINALIZED_STATES else None
     db.upsert_issue(key=key, repo=repo.full_name, number=issue.number, state="reproducing")
     clone_url = repo.clone_url
     workspace = await _prepare_workspace(
         sandbox.ensure_workspace,
+        recorded_branch=recorded_branch,
         settings=settings,
         github=github,
         repo=repo.full_name,
