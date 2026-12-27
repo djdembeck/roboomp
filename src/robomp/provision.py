@@ -5,8 +5,9 @@ everything agent processes later rely on:
 
 1. **Shared tool caches**: `ROBOMP_SHARED_CACHE_DIRS` plus every
    `workspace.shared_caches[].path`, owned `root:<slot_group>-cache` setgid
-   `2770`; runs on a contributor's PR lack that group. `per_slot` caches
-   instead get one private directory per slot UID, behind the same group.
+   `2770`; runs on a contributor's PR lack that group and can only read the
+   ones with a `pr_check` (`2775`). `per_slot` caches instead get one private
+   directory per slot UID, behind the same group.
 2. **Toolchains** (`[toolchains]` / profile / repo tables): `mise` installs
    each `tool@version` into an isolated tree under `toolchains_root`, the
    resolved bin dirs land in `<toolchains_root>/resolved.json`; `rustup = true`
@@ -290,12 +291,17 @@ def _install_rustup(cargo_home: Path, *, environ: Mapping[str, str]) -> None:
         shutil.rmtree(rustup_home, ignore_errors=True)
 
 
-def _share_with_slots(path: Path, group: str) -> None:
-    """Re-own `path` as `root:<group>`: setgid `2770` dirs, `0770` exec / `0660` files."""
+def _share_with_slots(path: Path, group: str, *, readable: bool = False) -> None:
+    """Re-own `path` as `root:<group>`: setgid `2770` dirs, `0770` exec / `0660` files.
+
+    `readable` lets everyone else read it. What slots add later is, too: they
+    run with umask `002`.
+    """
     gid = grp.getgrnam(group).gr_gid
+    dir_mode, exec_mode, file_mode = (0o2775, 0o775, 0o664) if readable else (0o2770, 0o770, 0o660)
     for root, dirs, files in os.walk(path):
         os.chown(root, 0, gid)
-        os.chmod(root, 0o2770)
+        os.chmod(root, dir_mode)
         for name in (*dirs, *files):
             entry = os.path.join(root, name)
             st = os.lstat(entry)
@@ -303,7 +309,7 @@ def _share_with_slots(path: Path, group: str) -> None:
                 os.lchown(entry, 0, gid)
             elif stat.S_ISREG(st.st_mode):
                 os.chown(entry, 0, gid)
-                os.chmod(entry, 0o770 if st.st_mode & 0o111 else 0o660)
+                os.chmod(entry, exec_mode if st.st_mode & 0o111 else file_mode)
 
 
 def _provision_slot_dirs(cache: SharedCacheSpec, slot_uids: Iterable[int], group: str) -> None:
@@ -311,10 +317,33 @@ def _provision_slot_dirs(cache: SharedCacheSpec, slot_uids: Iterable[int], group
     os.chown(cache.path, 0, grp.getgrnam(group).gr_gid)
     os.chmod(cache.path, 0o750)
     for slot_uid in slot_uids:
+        _provision_slot_dir(cache, slot_uid)
+
+
+def _provision_slot_dir(cache: SharedCacheSpec, slot_uid: int) -> None:
+    slot_dir = cache.slot_path(slot_uid)
+    os.makedirs(slot_dir, exist_ok=True)
+    os.chown(slot_dir, slot_uid, slot_uid)
+    os.chmod(slot_dir, 0o700)
+
+
+def trim_slot_caches(caches: Iterable[SharedCacheSpec], slot_uid: int) -> None:
+    """Empty the directories of an idle slot that outgrew their cache's `max_gb`."""
+    for cache in caches:
         slot_dir = cache.slot_path(slot_uid)
-        os.makedirs(slot_dir, exist_ok=True)
-        os.chown(slot_dir, slot_uid, slot_uid)
-        os.chmod(slot_dir, 0o700)
+        if cache.max_gb is None or not os.path.isdir(slot_dir):
+            continue
+        # `du` counts a hard-linked file once; Cargo links most of its output twice.
+        used = subprocess.run(["du", "-sk", slot_dir], capture_output=True, text=True, check=False).stdout.split()
+        used_gb = int(used[0]) / 1024**2 if used else 0.0
+        if used_gb <= cache.max_gb:
+            continue
+        shutil.rmtree(slot_dir)
+        _provision_slot_dir(cache, slot_uid)
+        log.info(
+            "emptied an oversized slot cache",
+            extra={"cache": cache.name, "slot_uid": slot_uid, "gb": round(used_gb, 1), "max_gb": cache.max_gb},
+        )
 
 
 def _own_by_root(agent_home: Path) -> None:
@@ -363,7 +392,7 @@ def _provision_shared_caches(
         if spec is not None and spec.per_slot:
             _provision_slot_dirs(spec, settings.slot_uids, group)
         else:
-            _share_with_slots(path, group)
+            _share_with_slots(path, group, readable=spec is not None and spec.pr_check is not None)
     return tuple(caches)
 
 

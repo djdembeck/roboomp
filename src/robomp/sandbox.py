@@ -29,9 +29,10 @@ There are four ownership zones on disk; do not let them blur:
    `omp`, 2000); slots read it through that group. A push copies commits in as
    a pack (`git_ops._import_commits`); nothing else flows back.
 3. **Shared tool caches** (`[[workspace.shared_caches]]` in `robomp.toml`):
-   multi-slot. Owned by `root:<slot_group>` with setgid `02770`; provisioned
-   by the deploy (e.g. `entrypoint.sh`). With `per_slot = true` each slot UID
-   gets a private `slot-<uid>` subdirectory instead.
+   multi-slot. Owned by `root:<slot_group>-cache` with setgid `02770` (`02775`
+   with a `pr_check`); provisioned by the deploy (e.g. `entrypoint.sh`). With
+   `per_slot = true` each slot UID gets a private `slot-<uid>` subdirectory
+   instead.
 4. **Agent HOME template** (`/srv/agent-home`): read-only, `root:root`
    `0755/0644`.
 
@@ -109,6 +110,8 @@ class Workspace:
     repo_full_name: str
     issue_number: int | str
     profile: RepoProfile | None = None
+    # Shared caches a run on a contributor's PR reads in place; see `SharedCacheSpec.pr_check`.
+    readable_caches: frozenset[str] = frozenset()
 
     @property
     def repro_dir(self) -> Path:
@@ -659,8 +662,9 @@ def _prepare_slot_runtime_env(
     private cache lives under the workspace-private XDG cache, each shared
     cache points at its host path (the slot's own subdirectory for a
     ``per_slot`` one) or, for a contributor's PR, at an empty directory in the
-    workspace, and ``workspace_config.env`` is applied last (it only
-    overrides TMPDIR/XDG_* when it names them explicitly).
+    workspace unless ``workspace.readable_caches`` names it, and
+    ``workspace_config.env`` is applied last (it only overrides TMPDIR/XDG_*
+    when it names them explicitly).
 
     ``toolchains`` + ``toolchains_root`` put the repo's provisioned tool
     bins and prepend shims ahead of the base ``PATH`` (the overlay's own
@@ -690,7 +694,7 @@ def _prepare_slot_runtime_env(
             env[pc.env] = str(target)
         active_uid = slot_uid if _slot_permissions_active(slot_uid) else None
         for sc in workspace_config.shared_caches:
-            if is_pr_head_branch(workspace.branch):
+            if is_pr_head_branch(workspace.branch) and sc.name not in workspace.readable_caches:
                 target = xdg_cache / "shared" / sc.name
                 needed.append(target)
                 env[sc.env] = str(target)
