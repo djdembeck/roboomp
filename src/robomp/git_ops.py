@@ -420,7 +420,8 @@ def _worktrees_holding_refs(repo_dir: Path, refs: tuple[str, ...]) -> dict[str, 
 
 def _remove_worktrees(repo_dir: Path, paths: list[str]) -> None:
     for path in paths:
-        proc = _run_git(["worktree", "remove", "--force", path], cwd=repo_dir, token=None)
+        # Twice: workspaces are locked worktrees.
+        proc = _run_git(["worktree", "remove", "--force", "--force", path], cwd=repo_dir, token=None)
         if proc.returncode != 0:
             log.warning(
                 "failed to remove worktree during fetch repair",

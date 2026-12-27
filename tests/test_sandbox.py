@@ -11,6 +11,7 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -1418,84 +1419,6 @@ def test_remove_workspace(tmp_path: Path, upstream_repo: Path) -> None:
     assert not ws.root.exists()
 
 
-def test_remove_workspace_prunes_pool_after_failed_worktree_remove(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mgr = SandboxManager(tmp_path)
-    # Create a real repo_dir on disk so `repo_dir.exists()` is True on entry.
-    ws_root = mgr.workspace_root("o/r", 7)
-    repo_dir = ws_root / "repo"
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)
-    (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
-
-    calls: list[tuple[list[str], object]] = []
-
-    def fake_safe_run(cmd, **k):
-        calls.append((list(cmd), k.get("cwd")))
-        # The `worktree remove` "times out" (124) and does NOT delete repo_dir,
-        # so the code must fall back to rmtree + prune. `prune` succeeds (0).
-        if cmd[:3] == ["git", "worktree", "remove"]:
-            return subprocess.CompletedProcess(cmd, 124, "", "timed out")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
-
-    mgr.remove_workspace(repo="o/r", number=7)
-
-    cmds = [c for c, _ in calls]
-    # The dangling registration must have been pruned, in the correct pool.
-    assert ["git", "worktree", "prune"] in cmds, (
-        "remove_workspace did not prune pool metadata after a failed worktree remove"
-    )
-    prune_idx = next(i for i, (c, _) in enumerate(calls) if c == ["git", "worktree", "prune"])
-    assert calls[prune_idx][1] == pool, "prune did not run in the repo's pool dir"
-    # And the remove was attempted first (ordering: remove before prune).
-    remove_idx = next(i for i, (c, _) in enumerate(calls) if c[:3] == ["git", "worktree", "remove"])
-    assert remove_idx < prune_idx
-    # The real checkout dir was cleaned up.
-    assert not repo_dir.exists()
-
-
-def test_remove_workspace_prunes_when_failed_remove_already_deleted_checkout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The reviewer's case: `git worktree remove` deletes the checkout dir but is
-    # killed (124) before clearing the pool's worktree registration. `repo_dir`
-    # is gone by the time we check, so a guard on `repo_dir.exists()` would skip
-    # the prune and leave dangling metadata; guarding on the return code must not.
-    mgr = SandboxManager(tmp_path)
-    ws_root = mgr.workspace_root("o/r", 9)
-    repo_dir = ws_root / "repo"
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)
-    (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
-
-    calls: list[tuple[list[str], object]] = []
-
-    def fake_safe_run(cmd, **k):
-        calls.append((list(cmd), k.get("cwd")))
-        if cmd[:3] == ["git", "worktree", "remove"]:
-            # Simulate git deleting the checkout, then dying before it could
-            # unregister the worktree from the pool.
-            repo_dir.rmdir()
-            return subprocess.CompletedProcess(cmd, 124, "", "timed out")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
-
-    mgr.remove_workspace(repo="o/r", number=9)
-
-    cmds = [c for c, _ in calls]
-    assert ["git", "worktree", "prune"] in cmds, (
-        "prune was skipped after a failed remove that had already deleted the checkout"
-    )
-    prune_idx = next(i for i, (c, _) in enumerate(calls) if c == ["git", "worktree", "prune"])
-    assert calls[prune_idx][1] == pool, "prune did not run in the repo's pool dir"
-
-
 def test_redact_credentials_strips_userinfo() -> None:
     from robomp.sandbox import redact_credentials
 
@@ -2371,7 +2294,11 @@ def test_ensure_workspace_raises_when_symbolic_ref_probe_times_out(
 
     # Force the repo_exists=True branch: the worktree already has a .git.
     repo_dir = mgr.workspace_root("o/r", 1) / "repo"
-    (repo_dir / ".git").mkdir(parents=True)
+    repo_dir.mkdir(parents=True)
+    gitdir = tmp_path / "metadata"
+    gitdir.mkdir()
+    (repo_dir / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    (gitdir / "gitdir").write_text(f"{repo_dir}/.git\n", encoding="utf-8")
 
     def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
         if cmd[:2] == ["git", "symbolic-ref"]:
@@ -2399,130 +2326,130 @@ def test_ensure_workspace_raises_when_symbolic_ref_probe_times_out(
         )
 
 
-def test_remove_workspace_real_prune_clears_dangling_registration(
-    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Integration guard: the other prune tests fully mock `_safe_run`, so the
-    # REAL `git worktree prune` never runs and the stale-metadata risk this
-    # patch targets is not actually exercised. Here we build a real workspace
-    # (real pool clone + real worktree registration), fake ONLY the
-    # `git worktree remove` to "time out" (124), and let the real rmtree+prune
-    # run. The dangling registration must actually be gone afterward, and a
-    # fresh add at the same path must succeed — the real integration risk.
-    import robomp.sandbox as s
-
-    mgr = SandboxManager(tmp_path / "workspaces")
-    ws = mgr.ensure_workspace(
+def _ensure(mgr: SandboxManager, upstream_repo: Path, number: int, **kwargs: Any) -> Workspace:
+    return mgr.ensure_workspace(
         repo="octo/widget",
-        number=21,
+        number=number,
         title="t",
         clone_url=str(upstream_repo),
         default_branch="main",
         author_name="robomp-bot",
         author_email="robomp-bot@example.invalid",
+        **kwargs,
     )
+
+
+def _registrations(mgr: SandboxManager) -> str:
     pool = mgr.pool_path("octo/widget")
-    repo_dir = ws.repo_dir
-    assert repo_dir.exists()
-    listed = subprocess.run(
-        ["git", "-C", str(pool), "worktree", "list", "--porcelain"],
-        capture_output=True,
-        text=True,
-        check=True,
+    return subprocess.run(
+        ["git", "-C", str(pool), "worktree", "list", "--porcelain"], capture_output=True, text=True, check=True
     ).stdout
-    assert str(repo_dir) in listed  # sanity: registration exists
 
-    real_safe_run = s._safe_run
 
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        if cmd[:3] == ["git", "worktree", "remove"]:
-            # A remove that "times out" without unregistering — the source must
-            # then rmtree the checkout and run the REAL prune to clear metadata.
-            return subprocess.CompletedProcess(cmd, 124, "", "timed out")
-        return real_safe_run(cmd, **k)  # type: ignore[arg-type]
+def test_prune_that_cannot_see_a_workspace_keeps_it(tmp_path: Path, upstream_repo: Path) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure(mgr, upstream_repo, 21)
+    # What a prune run by another slot sees: no such checkout.
+    hidden = ws.repo_dir.rename(ws.root / "hidden")
+    _git(["-C", str(mgr.pool_path("octo/widget")), "worktree", "prune"], cwd=tmp_path)
+    hidden.rename(ws.repo_dir)
 
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
+    _git(["status"], cwd=ws.repo_dir)
+
+
+def test_ensure_workspace_locks_a_worktree_made_before_locking(tmp_path: Path, upstream_repo: Path) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure(mgr, upstream_repo, 21)
+    _git(["-C", str(mgr.pool_path("octo/widget")), "worktree", "unlock", str(ws.repo_dir)], cwd=tmp_path)
+
+    _ensure(mgr, upstream_repo, 21)
+
+    assert "locked" in _registrations(mgr)
+
+
+@pytest.mark.parametrize("name_reused", [False, True])
+def test_ensure_workspace_rebuilds_lost_metadata_and_keeps_work(
+    tmp_path: Path, upstream_repo: Path, name_reused: bool
+) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure(mgr, upstream_repo, 21)
+    branch = ws.branch
+    (ws.repo_dir / "committed.txt").write_text("done", encoding="utf-8")
+    _git(["add", "."], cwd=ws.repo_dir)
+    _git(["commit", "-m", "work"], cwd=ws.repo_dir)
+    (ws.repo_dir / "draft.txt").write_text("not committed", encoding="utf-8")
+    shutil.rmtree(mgr.pool_path("octo/widget") / ".git" / "worktrees" / "repo")
+    if name_reused:
+        other = _ensure(mgr, upstream_repo, 22)
+        assert (other.repo_dir / ".git").read_text() == (ws.repo_dir / ".git").read_text()
+
+    again = _ensure(mgr, upstream_repo, 21, existing_branch=branch)
+
+    assert again.branch == branch
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=again.repo_dir, capture_output=True, text=True, check=True
+    ).stdout
+    assert status.split() == ["??", "draft.txt"]
+    assert (again.repo_dir / "committed.txt").exists()
+    if name_reused:
+        assert _ensure(mgr, upstream_repo, 22).branch == other.branch
+
+
+def test_remove_workspace_frees_the_path_and_branch(tmp_path: Path, upstream_repo: Path) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure(mgr, upstream_repo, 21)
+    kept = _ensure(mgr, upstream_repo, 22)
 
     mgr.remove_workspace(repo="octo/widget", number=21)
 
-    listed_after = subprocess.run(
-        ["git", "-C", str(pool), "worktree", "list", "--porcelain"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert str(repo_dir) not in listed_after, listed_after
-    # The path is genuinely reusable again — the actual failure the fix prevents.
-    subprocess.run(
-        ["git", "-C", str(pool), "worktree", "add", "--detach", str(repo_dir), "HEAD"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert repo_dir.exists()
+    assert not ws.root.exists()
+    assert str(ws.repo_dir) not in _registrations(mgr)
+    assert str(kept.repo_dir) in _registrations(mgr)
+    assert _ensure(mgr, upstream_repo, 21).repo_dir.exists()
+
+
+def test_remove_workspace_clears_a_registration_whose_checkout_is_gone(tmp_path: Path, upstream_repo: Path) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure(mgr, upstream_repo, 21)
+    shutil.rmtree(ws.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=21)
+
+    assert str(ws.repo_dir) not in _registrations(mgr)
+
+
+def test_worktree_add_recovers_from_an_interrupted_add(tmp_path: Path, upstream_repo: Path) -> None:
+    # Git leaves an interrupted add's registration locked, which blocks the next one.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure(mgr, upstream_repo, 21)
+    shutil.rmtree(ws.repo_dir)
+
+    assert (_ensure(mgr, upstream_repo, 21).repo_dir / ".git").exists()
 
 
 def test_worktree_add_cleans_partial_state_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # A `git worktree add` killed mid-op (124) or otherwise failing must leave no
-    # partial checkout and no dangling registration, or the event retry poisons
-    # itself on the same path.
     import robomp.sandbox as s
 
     pool = tmp_path / "pool"
-    pool.mkdir()
     repo_dir = tmp_path / "ws" / "repo"
-    repo_dir.mkdir(parents=True)
-    (repo_dir / "leftover").write_text("partial", encoding="utf-8")
+    registration = pool / ".git" / "worktrees" / "repo"
 
-    def boom_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
+    def interrupted(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
+        repo_dir.mkdir(parents=True)
+        (repo_dir / "partial").touch()
+        registration.mkdir(parents=True)
+        (registration / "gitdir").write_text(f"{repo_dir}/.git\n", encoding="utf-8")
+        (registration / "locked").touch()
         raise s.GitCommandError(cmd, 124, "", "timed out")
 
-    pruned: list[list[str]] = []
-
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        pruned.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr("robomp.sandbox._run", boom_run)
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
+    monkeypatch.setattr("robomp.sandbox._run", interrupted)
 
     with pytest.raises(GitCommandError) as exc:
         s._worktree_add(["git", "worktree", "add", str(repo_dir), "main"], pool=pool, repo_dir=repo_dir)
 
-    assert exc.value.returncode == 124  # the original add failure is surfaced
-    assert not repo_dir.exists()  # partial checkout removed
-    assert ["git", "worktree", "prune"] in pruned  # pool pruned
-
-
-def test_worktree_add_raises_prune_failure_chained_from_add_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # If the cleanup prune ALSO fails, that failure must be raised (a dangling
-    # registration left behind is what poisons the retry) — chained from the
-    # original add error so the root cause is not lost.
-    import robomp.sandbox as s
-
-    pool = tmp_path / "pool"
-    pool.mkdir()
-    repo_dir = tmp_path / "ws" / "repo"
-    repo_dir.mkdir(parents=True)
-
-    add_err = s.GitCommandError(["git", "worktree", "add"], 1, "", "add failed")
-
-    def boom_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        raise add_err
-
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, 124, "", "prune timed out")
-
-    monkeypatch.setattr("robomp.sandbox._run", boom_run)
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
-
-    with pytest.raises(GitCommandError) as exc:
-        s._worktree_add(["git", "worktree", "add", str(repo_dir), "main"], pool=pool, repo_dir=repo_dir)
-
-    assert exc.value.returncode == 124  # the PRUNE failure (124), not the add (1)
-    assert exc.value.__cause__ is add_err  # chained from the add error
+    assert exc.value.returncode == 124
+    assert not repo_dir.exists()
+    assert not registration.exists()
 
 
 def test_ensure_clone_fails_before_fetch_when_origin_probe_times_out(
@@ -2557,129 +2484,17 @@ def test_ensure_clone_fails_before_fetch_when_origin_probe_times_out(
     )
 
 
-def test_remove_workspace_raises_when_prune_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # After a failed `git worktree remove`, `git worktree prune` is the step that
-    # clears the dangling registration. If prune ITSELF fails (incl. a 124
-    # timeout), remove_workspace must raise so the cleanup event retries — not
-    # record success while stale metadata still blocks the next add.
-    mgr = SandboxManager(tmp_path)
-    ws_root = mgr.workspace_root("o/r", 31)
-    repo_dir = ws_root / "repo"
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)
-    (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
-
-    calls: list[list[str]] = []
-
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        calls.append(list(cmd))
-        if cmd[:3] == ["git", "worktree", "remove"]:
-            # Distinct code (1, NOT 124) so the assertion below proves the raised
-            # error came from PRUNE, not from the remove failure.
-            return subprocess.CompletedProcess(cmd, 1, "", "remove failed")
-        if cmd[:3] == ["git", "worktree", "prune"]:
-            return subprocess.CompletedProcess(cmd, 124, "", "prune timed out")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
-
-    with pytest.raises(GitCommandError) as exc:
-        mgr.remove_workspace(repo="o/r", number=31)
-    # Prune actually ran, and the surfaced error is prune's (124) — not remove's (1).
-    assert ["git", "worktree", "prune"] in calls, "prune did not run after a failed remove"
-    assert exc.value.returncode == 124
-
-
-def test_remove_workspace_prunes_when_checkout_already_gone_on_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A prior remove/worktree-add killed mid-flight can leave the checkout gone
-    # but the pool's worktree registration dangling. On the NEXT remove_workspace
-    # the checkout is already missing on entry, yet the stale registration must
-    # still be pruned — the old `if repo_dir.exists()` guard skipped it entirely.
-    mgr = SandboxManager(tmp_path)
-    ws_root = mgr.workspace_root("o/r", 33)
-    repo_dir = ws_root / "repo"
-    ws_root.mkdir(parents=True, exist_ok=True)  # ws_root present, but NO repo_dir
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)
-    (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
-    assert not repo_dir.exists()  # precondition: checkout already gone
-
-    calls: list[list[str]] = []
-
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
-
-    mgr.remove_workspace(repo="o/r", number=33)
-
-    # No `git worktree remove` (nothing to remove), but prune MUST run to clear
-    # any dangling registration for the missing path.
-    assert ["git", "worktree", "prune"] in calls, (
-        "prune was skipped for a checkout already gone on entry — dangling registration would persist"
-    )
-    assert not any(c[:3] == ["git", "worktree", "remove"] for c in calls)
-    assert not ws_root.exists()  # ws_root still cleaned up
-
-
-def test_remove_workspace_no_git_ops_when_pool_is_not_a_real_clone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # `ensure_clone` mkdir's the pool dir BEFORE cloning, so a failed first clone
-    # can leave a non-git dir at pool_path. A later remove_workspace (e.g. on
-    # reopen) must NOT run `git worktree prune` there — it would error on a
-    # non-git dir and raise. It must be a clean no-op that still clears ws_root.
+def test_remove_workspace_when_pool_is_not_a_real_clone(tmp_path: Path) -> None:
+    # `ensure_clone` creates the pool dir before cloning, so a failed first
+    # clone leaves an empty one.
     mgr = SandboxManager(tmp_path)
     ws_root = mgr.workspace_root("o/r", 41)
     ws_root.mkdir(parents=True, exist_ok=True)
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)  # exists but is NOT a git repo (no .git/HEAD)
+    mgr.pool_path("o/r").mkdir(parents=True, exist_ok=True)
 
-    calls: list[list[str]] = []
-
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 128, "", "not a git repository")
-
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
-
-    # Must NOT raise despite the pool dir existing.
     mgr.remove_workspace(repo="o/r", number=41)
 
-    assert calls == [], "ran git in a non-git pool dir — would error and raise on cleanup"
-    assert not ws_root.exists()  # ws_root still cleaned up
-
-
-def test_remove_workspace_skips_prune_on_repeat_close_after_full_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A fully-cleaned workspace has no ws_root. A duplicate/repeat close (GitHub
-    # can redeliver a close webhook) must NOT run a speculative `git worktree
-    # prune` on the shared pool every time — there is no dangling registration
-    # once the first cleanup succeeded. Guarded by `ws_root.exists()`.
-    mgr = SandboxManager(tmp_path)
-    ws_root = mgr.workspace_root("o/r", 43)
-    repo_dir = ws_root / "repo"
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)
-    (pool / ".git").mkdir(exist_ok=True)  # a REAL git pool (persists across closes)
-    assert not ws_root.exists() and not repo_dir.exists()  # already fully cleaned
-
-    calls: list[list[str]] = []
-
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
-
-    mgr.remove_workspace(repo="o/r", number=43)
-
-    assert calls == [], "repeat close ran a spurious git worktree prune on an already-clean workspace"
+    assert not ws_root.exists()
 
 
 def _seed_reclaimable_workspace(mgr: SandboxManager, repo: str, number: int) -> Path:

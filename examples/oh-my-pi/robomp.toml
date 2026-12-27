@@ -55,6 +55,8 @@ timeout = 3600
 # Rustup launcher only: the real toolchain is fetched lazily into RUSTUP_HOME
 # on first cargo invocation, driven by oh-my-pi's `rust-toolchain.toml`.
 [profiles.oh-my-pi.toolchains]
+# As pinned by the repo's `.bun-version`.
+tools = { bun = "1.5.0" }
 rustup = true
 
 [profiles.oh-my-pi.workspace]

@@ -423,27 +423,49 @@ def _run(
     return proc
 
 
-def _worktree_add(add_cmd: list[str], *, pool: Path, repo_dir: Path) -> None:
-    """Run `git worktree add`, cleaning partial state on failure.
+_WORKTREE_LOCK_REASON = "robomp workspace"
 
-    A worktree-add killed mid-operation (the 120s `_run` timeout surfaces as
-    GitCommandError 124, or any nonzero git failure) can leave a partial
-    checkout at `repo_dir` and/or a dangling pool worktree registration. Left
-    behind, the event retry hits stale metadata and fails again on the same
-    path. Best-effort remove the checkout and prune the pool, then re-raise so the
-    retry starts from a clean path. If the prune itself fails (incl. a 124
-    timeout), raise that instead — chained from the add error — since a
-    dangling registration left behind is exactly what poisons the retry.
+
+def _worktree_gitdir(repo_dir: Path) -> Path | None:
+    """The pool-side metadata directory of a worktree, or None when it is missing or another worktree's.
+
+    Git reuses freed names (`repo`, `repo1`, …), so a checkout whose metadata
+    was pruned can end up pointing at a newer worktree's.
     """
     try:
-        _run(add_cmd, cwd=pool)
-    except GitCommandError as add_err:
+        gitdir = Path((repo_dir / ".git").read_text(encoding="utf-8").strip().removeprefix("gitdir: "))
+        owner = (gitdir / "gitdir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return gitdir if os.path.realpath(owner) == os.path.realpath(repo_dir / ".git") else None
+
+
+def _forget_worktree(pool: Path, repo_dir: Path) -> None:
+    """Drop the pool's registrations for `repo_dir`, locked ones included.
+
+    `git worktree prune` skips locked entries, and an interrupted `add` leaves
+    its entry locked.
+    """
+    common = pool / ".git" if (pool / ".git").exists() else pool
+    target = os.path.realpath(repo_dir / ".git")
+    for owner in common.glob("worktrees/*/gitdir"):
+        if os.path.realpath(owner.read_text(encoding="utf-8").strip()) == target:
+            shutil.rmtree(owner.parent)
+
+
+def _worktree_add(add_cmd: list[str], *, pool: Path, repo_dir: Path) -> None:
+    """Run `git worktree add` for a missing checkout, cleaning partial state before and on failure.
+
+    The worktree is locked: slots cannot read each other's workspaces, so an
+    agent's `git worktree prune` would take every other one for deleted.
+    """
+    _forget_worktree(pool, repo_dir)
+    split = add_cmd.index("add") + 1
+    try:
+        _run([*add_cmd[:split], "--lock", "--reason", _WORKTREE_LOCK_REASON, *add_cmd[split:]], cwd=pool)
+    except GitCommandError:
         shutil.rmtree(repo_dir, ignore_errors=True)
-        pruned = _safe_run(["git", "worktree", "prune"], cwd=pool)
-        if pruned.returncode != 0:
-            raise GitCommandError(
-                ["git", "worktree", "prune"], pruned.returncode, pruned.stdout, pruned.stderr
-            ) from add_err
+        _forget_worktree(pool, repo_dir)
         raise
 
 
@@ -1041,6 +1063,16 @@ class SandboxManager:
             )
 
             repo_exists = (repo_dir / ".git").exists()
+            unregistered = ws_root / "repo.unregistered"
+            if repo_exists:
+                gitdir = _worktree_gitdir(repo_dir)
+                if gitdir is None:
+                    log.warning("worktree metadata lost; rebuilding", extra={"repo": repo, "number": number})
+                    shutil.rmtree(unregistered, ignore_errors=True)
+                    repo_dir.rename(unregistered)
+                    repo_exists = False
+                else:
+                    (gitdir / "locked").write_text(_WORKTREE_LOCK_REASON, encoding="utf-8")
             workspace_prepared = False
             slot_git_kwargs = _slot_subprocess_kwargs(slot_uid, slot_group=slot_group)
             slot_git_env: dict[str, str] | None = None
@@ -1103,6 +1135,15 @@ class SandboxManager:
                             pool=pool,
                             repo_dir=repo_dir,
                         )
+                if unregistered.exists():
+                    # Keep the old files, which may hold uncommitted edits, except
+                    # for a review: its head may have moved on since.
+                    if pr_head is None:
+                        (repo_dir / ".git").replace(unregistered / ".git")
+                        shutil.rmtree(repo_dir)
+                        unregistered.rename(repo_dir)
+                    else:
+                        shutil.rmtree(unregistered)
             else:
                 slot_git_env = _git_env_for_repo(repo_dir)
                 symref = ["git", "symbolic-ref", "--quiet", "--short", "HEAD"]
@@ -1297,38 +1338,11 @@ class SandboxManager:
             ws_root = self.workspace_root(repo, number)
             repo_dir = ws_root / "repo"
             pool = self.pool_path(repo)
-            # `repo_dir.exists()` is not a reliable proxy for "nothing to clean
-            # up in the pool": a worktree-add or a prior remove killed mid-flight
-            # can leave the checkout gone but the pool's worktree registration
-            # dangling, which fails the next `git worktree add` for this path.
-            # Only run git in a REAL pool clone: `ensure_clone` mkdir's the pool
-            # dir BEFORE cloning, so a failed first clone can leave a non-git dir
-            # here, and `git worktree prune` in it would error. Mirror
-            # `ensure_clone`'s own `.git`/`HEAD` validity check.
-            if (pool / ".git").exists() or (pool / "HEAD").exists():
-                needs_prune = False
-                if repo_dir.exists():
-                    removed = _safe_run(["git", "worktree", "remove", "--force", str(repo_dir)], cwd=pool)
-                    if removed.returncode != 0:
-                        shutil.rmtree(repo_dir, ignore_errors=True)
-                        needs_prune = True
-                elif ws_root.exists():
-                    # Checkout gone but the workspace root remains -> a prior op
-                    # was killed mid-flight and may have left a dangling
-                    # registration. A fully-cleaned workspace has no ws_root, so
-                    # a plain repeat close prunes nothing.
-                    needs_prune = True
-                if needs_prune:
-                    pruned = _safe_run(["git", "worktree", "prune"], cwd=pool)
-                    if pruned.returncode != 0:
-                        # Prune is the step that clears the dangling registration.
-                        # If it fails (incl. a 124 timeout), report it so the
-                        # cleanup event retries instead of recording success with
-                        # stale metadata still blocking the next add.
-                        raise GitCommandError(
-                            ["git", "worktree", "prune"], pruned.returncode, pruned.stdout, pruned.stderr
-                        )
+            # The workspace root goes last: a cleanup that failed halfway is
+            # found again by its retry, and a repeated close scans nothing.
             if ws_root.exists():
+                shutil.rmtree(repo_dir, ignore_errors=True)
+                _forget_worktree(pool, repo_dir)
                 shutil.rmtree(ws_root, ignore_errors=True)
 
     def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
