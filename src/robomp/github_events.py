@@ -206,24 +206,29 @@ def _pr_review_pr(
     skip_bots: frozenset[str],
     refusal_only: bool,
 ) -> RouteDecision:
-    """Build a `review_pr` decision for an incoming PR, or the matching skip."""
-    if str(pr.get("state") or "open") != "open":
-        return RouteDecision("skip", None, repo, None, "PR not open")
-    if bool(pr.get("draft")):
-        return RouteDecision("skip", None, repo, None, "draft PR")
-    if _is_bot_account(pr.get("user") or {}, bot_login):
-        return RouteDecision("skip", None, repo, None, "bot-authored PR")
-    if skip_bots and _normalize_bot_login(str((pr.get("user") or {}).get("login") or "")) in skip_bots:
-        return RouteDecision("skip", None, repo, None, "bot-authored PR (skip list)")
+    """Build a `review_pr` decision for an incoming PR, or the matching skip.
+
+    Skips keep the PR's key: `backlog.recover_missed` tells by it that the
+    delivery arrived.
+    """
     number = pr.get("number")
     if not isinstance(number, int):
         return RouteDecision("skip", None, repo, None, "PR missing number")
+    key = issue_key(repo, number)
+    if str(pr.get("state") or "open") != "open":
+        return RouteDecision("skip", None, repo, key, "PR not open")
+    if bool(pr.get("draft")):
+        return RouteDecision("skip", None, repo, key, "draft PR")
+    if _is_bot_account(pr.get("user") or {}, bot_login):
+        return RouteDecision("skip", None, repo, key, "bot-authored PR")
+    if skip_bots and _normalize_bot_login(str((pr.get("user") or {}).get("login") or "")) in skip_bots:
+        return RouteDecision("skip", None, repo, key, "bot-authored PR (skip list)")
     login, assoc = (None, None) if refusal_only else _submitter_info(pr)
     return RouteDecision(
         "queue",
         "review_pr",
         repo,
-        issue_key(repo, number),
+        key,
         f"pull_request.{action}",
         submitter=login,
         association=assoc,

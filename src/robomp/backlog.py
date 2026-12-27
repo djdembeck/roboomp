@@ -13,8 +13,10 @@ webhook delivery would.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import logging
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from robomp import github_events
@@ -25,7 +27,10 @@ from robomp.github_client import IssueIndexEntry, PullRequestInfo, RepoInfo, col
 from robomp.manual_triage import issues_opened_payload, repository_payload
 from robomp.tasks import pickup_reaction_target, react_eyes
 
+log = logging.getLogger(__name__)
 _PAGE = 100
+# How long a webhook delivery may lag behind the issue or PR it announces.
+_MISSED_GRACE = timedelta(minutes=10)
 
 
 @dataclass(slots=True, frozen=True)
@@ -41,11 +46,18 @@ class BacklogItem:
 
 
 async def sweep_backlog(
-    *, settings: Settings, db: Database, github: GitHubBackend, repo: str, dry_run: bool = False
+    *,
+    settings: Settings,
+    db: Database,
+    github: GitHubBackend,
+    repo: str,
+    dry_run: bool = False,
+    only: Collection[int] | None = None,
 ) -> list[BacklogItem]:
     """Queue every open issue and PR of `repo` that robomp has not handled, oldest first.
 
     `dry_run` reports the same decisions without writing events or reactions.
+    `only` restricts the sweep to these numbers.
 
     Raises:
         GitHubError: listing or fetching the repository's issues and PRs failed.
@@ -60,6 +72,8 @@ async def sweep_backlog(
         github.get_repo(repo),
         github.list_open_pull_requests(repo),
     )
+    if only is not None:
+        entries = [entry for entry in entries if entry.number in only]
     open_prs = {pr.number: pr for pr in prs}
 
     def resolve(repo_full: str, pr_number: int) -> str | None:
@@ -107,6 +121,34 @@ async def sweep_backlog(
                 await react_eyes(github, repo, *target)
         items.append(BacklogItem(entry.number, kind, entry.title, queued=True, reason=decision.task or ""))
     return items
+
+
+async def recover_missed(*, settings: Settings, db: Database, github: GitHubBackend, repo: str) -> None:
+    """Queue open issues and PRs whose `opened` delivery never arrived.
+
+    Runs after each index sync, which knows every number GitHub has handed out.
+    Each number is checked once, when it is `_MISSED_GRACE` old; the first scan
+    of a repo only records where to start, as older items belong to
+    `sweep_backlog`. Missed comments, pushes and labels leave no gap and stay
+    unnoticed.
+
+    Raises:
+        GitHubError: as `sweep_backlog`; the numbers are checked again next time.
+    """
+    cutoff = (datetime.now(UTC) - _MISSED_GRACE).strftime("%Y-%m-%dT%H:%M:%SZ")
+    upto, missed = await asyncio.to_thread(db.missed_numbers, repo, created_before=cutoff)
+    if missed:
+        items = await sweep_backlog(settings=settings, db=db, github=github, repo=repo, only=missed)
+        log.warning(
+            "missed webhook deliveries",
+            extra={
+                "repo": repo,
+                "queued": [item.number for item in items if item.queued],
+                "skipped": {item.number: item.reason for item in items if not item.queued},
+            },
+        )
+    if upto is not None:
+        await asyncio.to_thread(db.set_scanned_number, repo, upto)
 
 
 def _handled_reasons(

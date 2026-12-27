@@ -208,7 +208,8 @@ END;
 -- ingested. Absent row = repo never backfilled.
 CREATE TABLE IF NOT EXISTS issue_index_sync (
   repo        TEXT PRIMARY KEY,
-  last_synced TEXT NOT NULL
+  last_synced TEXT NOT NULL,
+  scanned_to  INTEGER
 );
 """
 
@@ -525,6 +526,8 @@ class Database:
         issue_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(issues)").fetchall()}
         if "classification" not in issue_cols:
             self._conn.execute("ALTER TABLE issues ADD COLUMN classification TEXT")
+        if "scanned_to" not in {row[1] for row in self._conn.execute("PRAGMA table_info(issue_index_sync)")}:
+            self._conn.execute("ALTER TABLE issue_index_sync ADD COLUMN scanned_to INTEGER")
         event_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(events)").fetchall()}
         if "model" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN model TEXT")
@@ -2125,6 +2128,40 @@ class Database:
         with self._lock:
             row = self._conn.execute("SELECT last_synced FROM issue_index_sync WHERE repo = ?", (repo,)).fetchone()
         return str(row["last_synced"]) if row is not None else None
+
+    def missed_numbers(self, repo: str, *, created_before: str) -> tuple[int | None, list[int]]:
+        """`(highest number old enough to check, open ones since the last scan without an "opened" event)`.
+
+        Nothing is missed on a repo's first scan. Record the first value with
+        `set_scanned_number` once the numbers are dealt with.
+        """
+        with self._lock:
+            upto = self._conn.execute(
+                "SELECT MAX(number) FROM issue_index WHERE repo = ? AND created_at <= ?", (repo, created_before)
+            ).fetchone()[0]
+            row = self._conn.execute("SELECT scanned_to FROM issue_index_sync WHERE repo = ?", (repo,)).fetchone()
+            if upto is None or row is None or row["scanned_to"] is None:
+                return upto, []
+            rows = self._conn.execute(
+                """
+                SELECT i.number FROM issue_index AS i
+                WHERE i.repo = ? AND i.number > ? AND i.number <= ? AND i.state = 'open'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM events AS e
+                    WHERE e.issue_key = (i.repo || '#' || i.number) COLLATE NOCASE
+                      AND e.event_type IN ('issues', 'pull_request')
+                      AND json_extract(e.payload_json, '$.action') = 'opened'
+                  )
+                ORDER BY i.number
+                """,
+                (repo, row["scanned_to"], upto),
+            ).fetchall()
+        return max(upto, row["scanned_to"]), [int(r["number"]) for r in rows]
+
+    def set_scanned_number(self, repo: str, number: int) -> None:
+        """Record that every number of `repo` up to `number` was checked for a missed delivery."""
+        with self._lock:
+            self._conn.execute("UPDATE issue_index_sync SET scanned_to = ? WHERE repo = ?", (number, repo))
 
     def set_issue_index_watermark(self, repo: str, last_synced: str) -> None:
         with self._lock:

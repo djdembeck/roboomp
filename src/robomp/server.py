@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from robomp import console, github_events, issue_index
 from robomp.artifact_cache import ArtifactCache
 from robomp.autoclose import AutocloseScheduler
+from robomp.backlog import recover_missed
 from robomp.config import Settings, get_settings
 from robomp.dashboard import render_index, static_dir
 from robomp.db import (
@@ -174,7 +175,12 @@ def _build_state(settings: Settings, pool_factory: _PoolFactory) -> dict[str, An
     )
     pool = pool_factory(settings, db, github, sandbox, git_transport)
     autoclose = AutocloseScheduler(settings=settings, db=db, github=github)
-    index_sync = IssueIndexSync(settings=settings, db=db, github=github)
+    index_sync = IssueIndexSync(
+        settings=settings,
+        db=db,
+        github=github,
+        on_synced=lambda repo: recover_missed(settings=settings, db=db, github=github, repo=repo),
+    )
     return {
         "settings": settings,
         "db": db,

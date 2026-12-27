@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -179,7 +179,16 @@ class IssueIndexSync:
     rather than hogging one.
     """
 
-    def __init__(self, *, settings: Settings, db: Database, github: GitHubBackend) -> None:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        db: Database,
+        github: GitHubBackend,
+        on_synced: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        """`on_synced` runs with the repo each time its index has fully caught up."""
+        self._on_synced = on_synced
         self._settings = settings
         self._db = db
         self._github = github
@@ -276,6 +285,8 @@ class IssueIndexSync:
             "issue index synced",
             extra={"repo": repo, "ingested": ingested, "backfill": watermark is None, "complete": exhausted},
         )
+        if exhausted and self._on_synced is not None:
+            await self._on_synced(repo)
         return ingested
 
 

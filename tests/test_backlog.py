@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from robomp.backlog import sweep_backlog
+import pytest
+
+from robomp.backlog import recover_missed, sweep_backlog
 from robomp.config import Settings
 from robomp.db import Database, issue_key
-from robomp.github_client import IssueIndexEntry, PullRequestInfo, RepoInfo
+from robomp.github_client import GitHubError, IssueIndexEntry, PullRequestInfo, RepoInfo
+from robomp.github_events import route_with_policy
 
 REPO = "octo/widget"
 
@@ -115,6 +118,87 @@ async def test_sweep_queues_only_untouched_items_and_reacts_once(settings: Setti
 
     assert [(i.number, i.reason) for i in again if i.number in (1, 5)] == [(1, "already queued"), (5, "already queued")]
     assert len(github.reactions) == 2
+
+
+def _index(db: Database, *numbers: int, created_at: str = "2026-01-01T00:00:00Z", pr: bool = False) -> None:
+    for n in numbers:
+        db.upsert_issue_index(replace(_entry(n, pr=pr), created_at=created_at))
+
+
+def _opened(db: Database, number: int, *, state: str = "done") -> None:
+    db.record_event(
+        delivery_id=f"hook-{number}",
+        event_type="issues",
+        repo=REPO,
+        issue_key=f"Octo/Widget#{number}",
+        payload={"action": "opened"},
+        state=state,  # type: ignore[arg-type]
+    )
+
+
+async def test_recover_missed_queues_each_gap_once(settings: Settings, db: Database) -> None:
+    github = _FakeGitHub(entries=[_entry(n) for n in (1, 11, 12, 13, 15)] + [_entry(14, pr=True)])
+    db.set_issue_index_watermark(REPO, "2026-01-01T00:00:00Z")
+    _index(db, 1, 10)
+
+    await recover_missed(settings=settings, db=db, github=github, repo=REPO)
+    assert github.pr_listings == 0  # first scan: older items are the backlog's
+
+    _index(db, 11, 12, 13)
+    _index(db, 14, pr=True)
+    _index(db, 15, created_at="2999-01-01T00:00:00Z")  # its delivery may still arrive
+    _opened(db, 11)
+    _opened(db, 13, state="skipped")
+    await recover_missed(settings=settings, db=db, github=github, repo=REPO)
+
+    queued = {n for n in range(1, 16) if db.get_event(f"backlog-octo__widget-{n}") is not None}
+    assert queued == {12, 14}
+
+    db.mark_event("backlog-octo__widget-12", "failed")
+    await recover_missed(settings=settings, db=db, github=github, repo=REPO)
+    assert db.get_event("backlog-octo__widget-12").state == "failed"
+    assert github.pr_listings == 1
+
+
+@pytest.mark.parametrize("change", [{"draft": True}, {"user": {"login": "roboomp", "type": "Bot"}}])
+def test_delivery_of_a_skipped_pr_counts_as_arrived(settings: Settings, db: Database, change: dict) -> None:
+    db.set_issue_index_watermark(REPO, "2026-01-01T00:00:00Z")
+    db.set_scanned_number(REPO, 1)
+    _index(db, 2, pr=True)
+    pr = {"number": 2, "state": "open", "user": {"login": "alice", "type": "User"}, **change}
+    payload = {"action": "opened", "pull_request": pr, "repository": {"full_name": REPO}}
+    decision = route_with_policy("pull_request", payload, settings)
+    assert not decision.should_queue
+
+    db.record_event(
+        delivery_id="hook",
+        event_type="pull_request",
+        repo=decision.repo,
+        issue_key=decision.issue_key,
+        payload=payload,
+        state="skipped",
+    )
+
+    assert db.missed_numbers(REPO, created_before="2026-06-01T00:00:00Z") == (2, [])
+
+
+async def test_recover_missed_checks_again_after_a_forge_error(settings: Settings, db: Database) -> None:
+    github = _FakeGitHub(entries=[_entry(2)])
+    db.set_issue_index_watermark(REPO, "2026-01-01T00:00:00Z")
+    _index(db, 1)
+    await recover_missed(settings=settings, db=db, github=github, repo=REPO)
+    _index(db, 2)
+
+    async def down(repo: str) -> RepoInfo:
+        raise GitHubError(502, "bad gateway")
+
+    working, github.get_repo = github.get_repo, down  # type: ignore[method-assign]
+    with pytest.raises(GitHubError):
+        await recover_missed(settings=settings, db=db, github=github, repo=REPO)
+    github.get_repo = working  # type: ignore[method-assign]
+    await recover_missed(settings=settings, db=db, github=github, repo=REPO)
+
+    assert db.get_event("backlog-octo__widget-2").state == "queued"
 
 
 async def test_dry_run_writes_nothing(settings: Settings, db: Database) -> None:
