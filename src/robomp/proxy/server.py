@@ -30,6 +30,7 @@ from fastapi.responses import JSONResponse
 
 from robomp.config import Settings
 from robomp.git_ops import (
+    CLONE_TIMEOUT_SECONDS,
     GitCommandError,
     HeadDriftError,
     pool_run_kwargs,
@@ -1122,16 +1123,13 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     # proper subprocess.kill plumbing would have to live inside
     # `git_ops._run_git`; flagged for follow-up.
 
-    async def _run_git_op(fn, *args, **kwargs):  # type: ignore[no-untyped-def]
+    async def _run_git_op(fn, *args, timeout=settings.gh_proxy_git_timeout_seconds, **kwargs):  # type: ignore[no-untyped-def]
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(fn, *args, **kwargs),
-                timeout=settings.gh_proxy_git_timeout_seconds,
-            )
+            return await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=timeout)
         except TimeoutError as exc:
             log.warning(
                 "gh-proxy: git op exceeded timeout",
-                extra={"op": fn.__name__, "timeout": settings.gh_proxy_git_timeout_seconds},
+                extra={"op": fn.__name__, "timeout": timeout},
             )
             raise HTTPException(504, f"git {fn.__name__} timed out") from exc
 
@@ -1147,6 +1145,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             await _run_git_op(
                 git_clone,
                 target,
+                timeout=CLONE_TIMEOUT_SECONDS,
                 clone_url=remote.url,
                 default_branch=default_branch,
                 token=remote.token,

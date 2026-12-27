@@ -237,6 +237,9 @@ def _basic_auth_header(token: str) -> str:
     return f"Authorization: Basic {base64.b64encode(raw).decode('ascii')}"
 
 
+CLONE_TIMEOUT_SECONDS = 900.0
+"""Cap on cloning a pool: one full download of a repository, much longer than any later fetch."""
+
 _DEFAULT_GIT_TIMEOUT_SECONDS = 120.0
 """Hard wall-clock cap on any one `git` invocation. Overridable per-call.
 
@@ -350,7 +353,7 @@ def _run_pool_git(
     auth_url: str | None = None,
     extra_env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
-    input: str | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """`_run_git` in a clone pool, as the pool's own user (see `pool_identity`)."""
     identity = pool_identity(pool_dir)
@@ -361,7 +364,7 @@ def _run_pool_git(
         auth_url=auth_url,
         extra_env={**(extra_env or {}), **(_POOL_USER_ENV if identity else {})},
         safe_directory=pool_dir,
-        input=input,
+        timeout=timeout,
         **identity,
     )
 
@@ -395,7 +398,10 @@ def clone(
     token: str | None,
     auth_url: str | None = None,
 ) -> None:
-    """Fresh `git clone --filter=blob:none` into `target`, as the pool's user.
+    """Fresh full `git clone` into `target`, as the pool's user.
+
+    Full, so that every checkout reads history from here: a partial clone makes
+    each of them download old file versions one by one, without credentials.
 
     Checkouts borrow the pool's objects, also ones no pool ref reaches any
     more, so its garbage collection never deletes any.
@@ -408,7 +414,6 @@ def clone(
         "clone",
         "-c",
         "gc.pruneExpire=never",
-        "--filter=blob:none",
         "--no-tags",
         "--branch",
         default_branch,
@@ -416,7 +421,7 @@ def clone(
         str(target),
     ]
     _check(
-        _run_pool_git(args, target, cwd=target.parent, token=token, auth_url=auth_url),
+        _run_pool_git(args, target, cwd=target.parent, token=token, auth_url=auth_url, timeout=CLONE_TIMEOUT_SECONDS),
         ["git", *args],
     )
 
@@ -442,7 +447,6 @@ def fetch_prune(
             "fetch",
             "--prune",
             "--no-tags",
-            "--filter=blob:none",
             remote_url,
             "+refs/heads/*:refs/remotes/origin/*",
         ]
@@ -450,53 +454,6 @@ def fetch_prune(
     _check(
         _run_pool_git(args, repo_dir, token=token, auth_url=auth_url, extra_env=extra_env),
         ["git", *args],
-    )
-
-
-def _backfill_tip_blobs(
-    repo_dir: Path,
-    rev: str,
-    remote: str,
-    *,
-    token: str | None,
-    auth_url: str | None,
-    extra_env: Mapping[str, str] | None,
-) -> subprocess.CompletedProcess[str] | None:
-    """Fetch the blobs of ``rev``'s tree that the blob:none pool lacks.
-
-    A checkout of ``rev`` then never needs a lazy promisor fetch, which in
-    proxy-transport deployments runs in the orchestrator without a PAT and
-    dies (oh-my-pi#1818). Only the tip tree is materialized, not ``rev``'s
-    history, so the transfer is the files changed since the pool last saw
-    them. Returns the fetch result, or ``None`` when nothing was missing.
-
-    Raises ``GitCommandError`` if ``rev`` cannot be walked locally.
-    """
-    listing = ["rev-list", "--objects", "--missing=print", "--no-object-names", "-n1", rev]
-    walked = _check(_run_pool_git(listing, repo_dir), ["git", *listing])
-    missing = [line[1:] for line in walked.stdout.splitlines() if line.startswith("?")]
-    if not missing:
-        return None
-    # Same request git's own lazy fetch sends: explicit object ids (served
-    # regardless of the filter), no negotiation, no ref updates.
-    args = [
-        "-c",
-        "fetch.negotiationAlgorithm=noop",
-        "fetch",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--recurse-submodules=no",
-        "--filter=blob:none",
-        "--stdin",
-        remote,
-    ]
-    return _run_pool_git(
-        args,
-        repo_dir,
-        token=token,
-        auth_url=auth_url,
-        extra_env=extra_env,
-        input="\n".join(missing) + "\n",
     )
 
 
@@ -508,45 +465,18 @@ def fetch_ref(
     remote_url: str | None = None,
     auth_url: str | None = None,
 ) -> None:
-    """Fetch ``<ref>`` from origin AND materialize the blobs of its tree.
-
-    Callers invoke this immediately before a ``git worktree add`` / checkout
-    that needs the working-tree contents, so those blobs MUST be present after
-    this returns. ``<repo_dir>`` is typically a ``--filter=blob:none`` partial
-    clone, so the ref fetch itself brings commits and trees only;
-    :func:`_backfill_tip_blobs` then fetches exactly the missing blobs of the
-    tip. (An earlier ``--refetch --no-filter`` did the same job by re-downloading
-    and re-indexing the ref's entire history on every call.) The on-disk
-    partial-clone config is untouched, so ``fetch_prune`` stays cheap.
+    """Fetch ``<ref>`` from origin.
 
     Best-effort: a failure is logged and swallowed because the caller still
-    attempts the checkout, and a stale-ref worktree add surfaces a more
-    actionable error than this fetch ever could.
+    attempts the checkout, whose error about a stale ref is more actionable
+    than this fetch's ever could be.
     """
     remote = remote_url or "origin"
     extra_env = _explicit_remote_env(remote_url, cwd=repo_dir)
     args = ["fetch", "--no-tags", remote, _branch_refspec(ref) if remote_url else ref]
     proc = _run_pool_git(args, repo_dir, token=token, auth_url=auth_url, extra_env=extra_env)
-    if proc.returncode == 0:
-        try:
-            backfill = _backfill_tip_blobs(
-                repo_dir,
-                "FETCH_HEAD",
-                remote,
-                token=token,
-                auth_url=auth_url,
-                extra_env=extra_env,
-            )
-        except GitCommandError as exc:
-            log.debug("fetch_ref blob backfill failed", extra={"ref": ref, "stderr": exc.stderr})
-            return
-        if backfill is None or backfill.returncode == 0:
-            return
-        proc = backfill
-    log.debug(
-        "fetch_ref non-fatal failure",
-        extra={"ref": ref, "stderr": proc.stderr},
-    )
+    if proc.returncode != 0:
+        log.debug("fetch_ref non-fatal failure", extra={"ref": ref, "stderr": proc.stderr})
 
 
 _UNSAFE_REF_BODY_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
@@ -581,14 +511,9 @@ def fetch_pr_head(
     head_sha: str | None = None,
     same_repo: bool = False,
 ) -> None:
-    """Fetch the PR head, falling back to a verified same-repo branch.
+    """Fetch the PR head into ``FETCH_HEAD``, falling back to a verified same-repo branch.
 
-    Immediately followed by ``git worktree add --detach FETCH_HEAD`` for PR
-    review checkouts, so the head's tree blobs are backfilled the same way as
-    :func:`fetch_ref`; without them the worktree-add triggers a promisor lazy
-    fetch that fails under proxy-transport deployments (oh-my-pi#1818).
-
-    Raises ``GitCommandError`` when fetching, SHA verification, or backfill fails.
+    Raises ``GitCommandError`` when fetching or SHA verification fails.
     """
     if pr_number <= 0:
         raise ValueError(f"invalid pr_number={pr_number!r}")
@@ -633,16 +558,6 @@ def fetch_pr_head(
                 probe.stdout,
                 f"PR head SHA mismatch: expected {head_sha}, fetched {probe.stdout.strip()}",
             ) from None
-    backfill = _backfill_tip_blobs(
-        repo_dir,
-        "FETCH_HEAD",
-        remote,
-        token=token,
-        auth_url=auth_url,
-        extra_env=extra_env,
-    )
-    if backfill is not None:
-        _check(backfill, ["git", "fetch", "--stdin", remote])
 
 
 @dataclass(slots=True, frozen=True)
@@ -795,7 +710,7 @@ def _import_commits(repo_dir: Path, pool_dir: Path, head: str, slot_uid: int | N
         return
     known = ["for-each-ref", "--format=^%(objectname)", "refs/remotes/origin"]
     exclude = _check(_run_pool_git(known, pool_dir), ["git", *known]).stdout
-    pack = ["git", "pack-objects", "--revs", "--stdout", "-q", "--missing=allow-promisor"]
+    pack = ["git", "pack-objects", "--revs", "--stdout", "-q"]
     index = ["git", "index-pack", "--stdin"]
     with tempfile.TemporaryFile() as file:
         for cmd, options in (

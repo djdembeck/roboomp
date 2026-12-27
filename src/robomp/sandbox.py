@@ -826,8 +826,8 @@ def _purge_trash(staged: Iterable[Path]) -> None:
 # ---------- SandboxManager ----------
 
 
-# The pool's settings a checkout needs to reach the same remote and fetch blobs the pool lacks.
-_CHECKOUT_CONFIG = r"^(core\.repositoryformatversion|extensions\.partialclone|remote\.origin\..*)$"
+# The pool's settings a checkout needs to reach the same remote.
+_CHECKOUT_CONFIG = r"^remote\.origin\."
 
 
 def _has_checkout(repo_dir: Path) -> bool:
@@ -990,7 +990,6 @@ class SandboxManager:
 
         if start is not None:
             git("init", "-q")
-            # `origin` as the pool has it, with the partial-clone settings that let git fetch missing blobs.
             settings = pool_git("config", "--null", "--get-regexp", _CHECKOUT_CONFIG)
             pairs = [entry.split("\n", 1) for entry in settings.split("\0") if entry]
             for key, value in (*pairs, ("user.name", author_name), ("user.email", author_email)):

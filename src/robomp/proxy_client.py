@@ -22,7 +22,7 @@ from typing import Any, Literal, cast
 
 import httpx
 
-from robomp.git_ops import GitCommandError, HeadDriftError, PushResult
+from robomp.git_ops import CLONE_TIMEOUT_SECONDS, GitCommandError, HeadDriftError, PushResult
 from robomp.github_client import (
     CommentInfo,
     GitHubError,
@@ -555,15 +555,16 @@ class ProxyGitTransport:
 
     _TRANSIENT_RETRY_DELAYS = (2.0, 5.0, 15.0)
 
-    def _post(self, path: str, body: Mapping[str, Any]) -> Mapping[str, Any]:
+    def _post(self, path: str, body: Mapping[str, Any], *, timeout: float | None = None) -> Mapping[str, Any]:
         body_bytes = json.dumps(body).encode("utf-8")
+        limits = self._timeout if timeout is None else httpx.Timeout(timeout, connect=10.0)
         last_exc: Exception | None = None
         for attempt, delay in enumerate((*self._TRANSIENT_RETRY_DELAYS, None)):
             try:
                 headers = _signed_headers("POST", path, body_bytes, self._key)
                 headers["Content-Type"] = "application/json"
                 with self._client() as client:
-                    resp = client.request("POST", path, content=body_bytes, headers=headers)
+                    resp = client.request("POST", path, content=body_bytes, headers=headers, timeout=limits)
                 if resp.status_code >= 400:
                     raise _decode_error(resp)
                 if resp.status_code == 204 or not resp.content:
@@ -586,6 +587,8 @@ class ProxyGitTransport:
         self._post(
             "/gh/v1/git/clone",
             {"repo": repo, "clone_url": clone_url, "default_branch": default_branch},
+            # Outlasts the proxy's own limit, so its error arrives instead of a retry starting a second clone.
+            timeout=CLONE_TIMEOUT_SECONDS + 30,
         )
 
     def fetch_pool(self, *, repo: str, pool_dir: Path) -> None:

@@ -110,7 +110,7 @@ def _stage_pool(cfg: Settings, upstream: Path, repo: str = "octo/widget") -> Pat
     """Pre-stage the shared pool clone that the fetch endpoints operate on."""
     pool_dir = Path(cfg.workspace_root) / "_pool" / repo.replace("/", "__")
     pool_dir.parent.mkdir(parents=True, exist_ok=True)
-    _git(["clone", "--filter=blob:none", str(upstream), str(pool_dir)], Path(cfg.workspace_root))
+    _git(["clone", str(upstream), str(pool_dir)], Path(cfg.workspace_root))
     return pool_dir
 
 
